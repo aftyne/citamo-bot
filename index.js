@@ -346,6 +346,15 @@ async function handleCdlMenu(msg, menuKey, url) {
   await react("🔍");
   try {
     const info = await withJobSlot(() => probeMediaInfo(url));
+
+    // Photo-only post with no audio track: skip the MP4/MP3 menu and send photo(s) immediately
+    if (info.isCarousel && !info.hasAudio) {
+      const preResolvedMeta = info.slideUrls?.length
+        ? { slideUrls: info.slideUrls, audioUrl: null, canonicalUrl: url }
+        : null;
+      return handleCdlDownload(msg, "mp4", url, info.title, preResolvedMeta);
+    }
+
     const durationText = formatDuration(info.duration);
     const opt1 = info.isCarousel ? "*img*" : "*mp4*";
     const opt1Label = info.isCarousel ? "Photo + Audio" : "HD Video (MP4)";
@@ -375,7 +384,7 @@ async function handleCdlMenu(msg, menuKey, url) {
   }
 }
 
-async function handleCdlDownload(msg, format, url, preferredTitle = "") {
+async function handleCdlDownload(msg, format, url, preferredTitle = "", preResolvedMeta = null) {
   const jid = msg.key.remoteJid;
   const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
 
@@ -384,7 +393,7 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "") {
   try {
     await withJobSlot(async () => {
       if (format === "mp4") {
-        media = await downloadVideo(url);
+        media = await downloadVideo(url, preResolvedMeta);
         if (media.kind === "carousel") {
           console.log(
             `[.cdl mp4] Sending ${media.slides.length} carousel slide(s) to ${jid}`,
@@ -395,7 +404,10 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "") {
               i === 0 && media.totalAvailSlides > media.slides.length
                 ? ` (Showing first ${media.slides.length} of ${media.totalAvailSlides} slides)`
                 : "";
-            const caption = `📸 Slide ${i + 1}/${media.slides.length}${extraNote}`;
+            const caption =
+              media.slides.length === 1 && !extraNote
+                ? "📸 Photo"
+                : `📸 Slide ${i + 1}/${media.slides.length}${extraNote}`;
             await sendSafe(
               jid,
               { image: { url: slidePath }, caption },

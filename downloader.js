@@ -287,7 +287,9 @@ export function run(cmd, args, timeoutMs = TIMEOUT_MS) {
           return reject(new Error(`Download or processing timed out after ${timeoutMs / 1000}s`));
         }
         if (err) {
-          console.error(`[downloader] ${cmd} error:`, stderr || err.message);
+          if (!(cmd === "yt-dlp" && /No video formats found/i.test(stderr || ""))) {
+            console.error(`[downloader] ${cmd} error:`, stderr || err.message);
+          }
           if (
             /Sign in to confirm your age|age-restricted|inappropriate for some users|does not pass filter/i.test(
               `${stderr}\n${stdout}`,
@@ -1076,6 +1078,7 @@ export async function probeMediaInfo(url) {
           duration: null,
           safeTitle: sanitizeFileName(baseTitle),
           isCarousel: true,
+          hasAudio: true,
         };
       }
     } catch (err) {
@@ -1088,6 +1091,7 @@ export async function probeMediaInfo(url) {
       duration: null,
       safeTitle: "tiktok_carousel",
       isCarousel: true,
+      hasAudio: true,
     };
   }
 
@@ -1103,6 +1107,8 @@ export async function probeMediaInfo(url) {
             duration: null,
             safeTitle: sanitizeFileName(baseTitle),
             isCarousel: true,
+            hasAudio: false,
+            slideUrls: pinMeta.images,
           };
         }
         if (pinMeta.kind === "video") {
@@ -1125,8 +1131,10 @@ export async function probeMediaInfo(url) {
     const out = await run(
       "yt-dlp",
       [
+        "--ignore-no-formats-error",
         "--dump-single-json",
-        "--no-playlist",
+        "--playlist-items",
+        "1-15",
         "--no-warnings",
         ...getYtDlpSecurityArgs(false),
         "--",
@@ -1137,6 +1145,65 @@ export async function probeMediaInfo(url) {
     const info = JSON.parse(out);
     const rawTitle = (info?.title || info?.fulltitle || "Media Link").trim();
     assertSafeContentMetadata(rawTitle, info?.age_limit);
+
+    const formats = Array.isArray(info?.formats) ? info.formats : [];
+    const hasVideoFormat = formats.some(
+      (f) =>
+        f?.vcodec &&
+        f.vcodec !== "none" &&
+        !/^(jpg|jpeg|png|webp|gif)$/i.test(f.ext || ""),
+    );
+    const hasAudioFormat = formats.some(
+      (f) =>
+        (f?.acodec && f.acodec !== "none") ||
+        (f?.audio_ext && f.audio_ext !== "none"),
+    );
+
+    if (!hasVideoFormat) {
+      const slideUrls = [];
+      let entryHasVideo = false;
+      if (Array.isArray(info?.entries) && info.entries.length > 0) {
+        for (const entry of info.entries) {
+          if (!entry) continue;
+          assertSafeContentMetadata(entry.title || "", entry.age_limit);
+          if (
+            entry.vcodec &&
+            entry.vcodec !== "none" &&
+            !/^(jpg|jpeg|png|webp|gif)$/i.test(entry.ext || "")
+          ) {
+            entryHasVideo = true;
+            break;
+          }
+          const imgCandidate =
+            (entry.url && /\.(jpe?g|png|webp|gif)(\?|$)/i.test(entry.url) ? entry.url : null) ||
+            entry.thumbnails?.slice(-1)[0]?.url ||
+            entry.thumbnail ||
+            null;
+          if (imgCandidate && /^https?:\/\//i.test(imgCandidate)) {
+            slideUrls.push(imgCandidate);
+          }
+        }
+      } else if (Array.isArray(info?.thumbnails) && info.thumbnails.length > 0) {
+        const bestThumb = info.thumbnails[info.thumbnails.length - 1]?.url;
+        if (bestThumb && /^https?:\/\//i.test(bestThumb)) {
+          slideUrls.push(bestThumb);
+        }
+      }
+
+      if (!entryHasVideo && slideUrls.length > 0) {
+        const baseTitle = rawTitle.slice(0, 80) || "Photo Post";
+        const count = slideUrls.length;
+        return {
+          title: `${baseTitle} (${count} ${count === 1 ? "photo" : "photos"})`,
+          duration: null,
+          safeTitle: sanitizeFileName(baseTitle),
+          isCarousel: true,
+          hasAudio: hasAudioFormat,
+          slideUrls,
+        };
+      }
+    }
+
     const duration =
       typeof info?.duration === "number" && Number.isFinite(info.duration) ? info.duration : null;
     return {
@@ -1626,8 +1693,10 @@ async function extractCarouselMetadata(url) {
  * Download up to MAX_CAROUSEL_SLIDES (10) validated slide images (concurrency 3)
  * and optional background MP3 audio into jobDir.
  */
-async function resolveCarouselPost(url, jobDir, existingAudioPath = null) {
-  const meta = await extractCarouselMetadata(url);
+async function resolveCarouselPost(url, jobDir, existingAudioPath = null, preResolvedMeta = null) {
+  const meta = preResolvedMeta?.slideUrls?.length
+    ? preResolvedMeta
+    : await extractCarouselMetadata(url);
   if (!meta || !meta.slideUrls?.length) return null;
 
   const totalAvailSlides = meta.slideUrls.length;
@@ -1861,10 +1930,22 @@ export async function buildCarouselStatusVideo(slides, audioPath, jobDir) {
  * Download a WhatsApp-safe (H.264/AAC MP4) video or multi-slide photo carousel
  * for `.c <url>` or `.cdl` (`1` / `mp4`).
  */
-export async function downloadVideo(url) {
+export async function downloadVideo(url, preResolvedMeta = null) {
   const resolved = await resolveTikTokUrl(url);
 
   return withJobDir("", async (jobDir, cleanup) => {
+    if (preResolvedMeta?.slideUrls?.length) {
+      const carousel = await resolveCarouselPost(
+        resolved.canonicalUrl,
+        jobDir,
+        null,
+        preResolvedMeta,
+      );
+      if (carousel) {
+        return { ...carousel, cleanup };
+      }
+    }
+
     if (!resolved.isPhotoMode) {
       try {
         const rawPath = await downloadRawToJobDir(resolved.canonicalUrl, jobDir);
