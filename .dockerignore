@@ -1,0 +1,16 @@
+.git
+.github
+.agents
+node_modules
+auth_info_baileys
+data
+temp
+.env
+.env.*
+cookies.txt
+*.cookies
+*.mp4
+*.part
+*.ytdl
+test-downloader.js
+*.md

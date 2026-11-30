@@ -26,9 +26,12 @@ const CAROUSEL_FETCH_TIMEOUT_MS = 15_000;
 const CAROUSEL_MAX_REDIRECTS = 5;
 const CAROUSEL_CONCURRENCY = 3;
 
-// Startup sweep: clear orphans from previous crashes, then ensure ./temp exists.
-fs.rmSync(TEMP_ROOT, { recursive: true, force: true });
+// Startup sweep: clear orphans from previous crashes without removing TEMP_ROOT itself
+// (safe when TEMP_ROOT is a Docker tmpfs mount point).
 fs.mkdirSync(TEMP_ROOT, { recursive: true });
+for (const entry of fs.readdirSync(TEMP_ROOT)) {
+  fs.rmSync(path.join(TEMP_ROOT, entry), { recursive: true, force: true });
+}
 
 const FORMAT =
   "bestvideo[ext=mp4][vcodec^=avc]+bestaudio[ext=m4a]/bestvideo[ext=mp4][vcodec^=avc]+bestaudio/bestvideo+bestaudio/best[ext=mp4][vcodec^=avc]/best[ext=mp4]/best";
@@ -279,7 +282,11 @@ export function run(cmd, args, timeoutMs = TIMEOUT_MS) {
     const child = execFile(
       cmd,
       args,
-      { maxBuffer: 10 * 1024 * 1024, windowsHide: true },
+      {
+        maxBuffer: 10 * 1024 * 1024,
+        windowsHide: true,
+        detached: process.platform !== "win32",
+      },
       (err, stdout, stderr) => {
         clearTimeout(timer);
         if (timedOut) {
@@ -321,6 +328,12 @@ export function run(cmd, args, timeoutMs = TIMEOUT_MS) {
       timedOut = true;
       if (process.platform === "win32" && child.pid) {
         execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], () => {});
+      } else if (child.pid) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
       } else {
         child.kill("SIGKILL");
       }

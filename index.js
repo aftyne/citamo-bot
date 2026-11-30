@@ -200,6 +200,7 @@ async function startSock() {
     }
     if (connection === "close") {
       sock.ev.removeAllListeners();
+      if (shuttingDown) return;
       const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
 
       if (statusCode === DisconnectReason.loggedOut) {
@@ -711,5 +712,18 @@ async function handleStatusCommand(msg, url) {
     if (media?.cleanup) await media.cleanup();
   }
 }
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}. Closing WhatsApp socket cleanly...`);
+  try {
+    activeSock?.ws?.close();
+  } catch {}
+  setTimeout(() => process.exit(0), 500).unref();
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
 
 startSock().catch(console.error);

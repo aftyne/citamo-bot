@@ -1,0 +1,53 @@
+name: Deploy citamo-bot
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  schedule:
+    # Weekly yt-dlp refresh: Sunday 20:00 UTC (Monday 03:00 WIB)
+    - cron: "0 20 * * 0"
+  workflow_dispatch:
+    inputs:
+      refresh_ytdlp:
+        description: "Force rebuild yt-dlp layer to latest release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-citamo-bot
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Trigger locked-down VPS deploy script over SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_HOST_KEY: ${{ secrets.VPS_HOST_KEY }}
+          DEPLOY_MODE: ${{ (github.event_name == 'schedule' || inputs.refresh_ytdlp == true) && 'refresh' || 'deploy' }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$VPS_HOST_KEY" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+          # Uses forced-command authorized_keys on VPS; server only accepts "deploy" or "refresh".
+          ssh -i ~/.ssh/id_deploy \
+              -p "${VPS_PORT:-22}" \
+              -o StrictHostKeyChecking=yes \
+              -o BatchMode=yes \
+              -o ConnectTimeout=15 \
+              "${VPS_USER}@${VPS_HOST}" \
+              "$DEPLOY_MODE"
