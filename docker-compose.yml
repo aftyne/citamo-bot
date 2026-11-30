@@ -37,8 +37,8 @@ services:
     volumes:
       # Persisted WhatsApp auth state (stored outside git working tree)
       - ./data/auth_info_baileys:/app/auth_info_baileys
-      # Optional read-only secrets directory (drop cookies.txt here if needed)
-      - ./data/secrets:/run/secrets:ro
+      # Optional secrets directory (drop cookies.txt here; writable so yt-dlp can save refreshed cookies)
+      - ./data/secrets:/run/secrets
 
     # RAM-backed ephemeral scratch (zero VPS SSD wear; auto-wiped on restart/crash)
     tmpfs:
