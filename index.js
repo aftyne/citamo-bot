@@ -14,12 +14,14 @@ import {
   downloadAndOptimizeForStatus,
   downloadAudioMp3,
   probeMediaInfo,
+  userError,
 } from "./downloader.js";
 import {
   createSticker,
   convertStickerToMedia,
   MAX_STICKER_CONVERT_BYTES,
 } from "./sticker.js";
+import { convertPdfToPngs, parsePdfArgs, MAX_PDF_BYTES } from "./pdf.js";
 
 const INLINE_LIMIT_MB = 50;
 const MAX_STICKER_BYTES = 15 * 1024 * 1024;
@@ -37,6 +39,8 @@ const STICKER_TO_MEDIA_USAGE =
   "Usage: Reply to a sticker with .cimg (to PNG), .cvid (to MP4 video), or .cgif (to looping GIF).";
 const CDL_USAGE =
   "Usage: Send .cdl <url> (for interactive MP4/MP3 menu) or .cdl mp4 <url> / .cdl mp3 <url>.";
+const PDF_USAGE =
+  'Usage: Reply to a PDF with .cpng, send a PDF with caption .cpng, or send .cpng <pdf-url> (optional: page range like "1-5", or "img" for inline image).';
 const HELP_TEXT = `🤖 *CITAMO BOT — COMMANDS*
 
 🎬 *Video, Audio & Carousels*
@@ -50,6 +54,9 @@ const HELP_TEXT = `🤖 *CITAMO BOT — COMMANDS*
 • \`.csc crop [url]\` — Square-cropped sticker
 • \`.cimg\` — Sticker to PNG image _(reply)_
 • \`.cvid / .cgif\` — Animated sticker to MP4/GIF _(reply)_
+
+📄 *PDF Tools* _(reply, caption, or URL)_
+• \`.cpng [pages] [img] [url]\` — PDF to high-quality PNG
 
 💡 *Supports:* YouTube, TikTok, IG, FB, X, Reddit, SoundCloud & more.`;
 
@@ -97,6 +104,12 @@ function formatDuration(seconds) {
   const mins = Math.floor(seconds / 60);
   const secs = Math.floor(seconds % 60);
   return ` (${mins}:${String(secs).padStart(2, "0")})`;
+}
+
+function formatUserError(err, prefix, fallback) {
+  return err?.isUserSafe && err.message
+    ? `❌ ${prefix}: ${err.message.slice(0, 200)}`
+    : `❌ ${fallback}`;
 }
 
 async function withJobSlot(fn) {
@@ -175,6 +188,23 @@ function extractStickerMediaNode(unwrapped) {
   return null;
 }
 
+/**
+ * Inspect an unwrapped message payload and return document metadata with a PDF flag.
+ */
+function extractPdfDocumentNode(unwrapped) {
+  const doc = unwrapped?.documentMessage;
+  if (!doc) return null;
+  const mimetype = (doc.mimetype || "").split(";")[0].trim().toLowerCase();
+  const fileName = doc.fileName || "";
+  const isPdf = mimetype === "application/pdf" || /\.pdf$/i.test(fileName);
+  return {
+    isPdf,
+    mimetype,
+    fileName,
+    fileLength: Number(doc.fileLength || 0),
+  };
+}
+
 async function startSock() {
   const { state, saveCreds } = await useMultiFileAuthState("auth_info_baileys");
   const sock = makeWASocket({
@@ -196,7 +226,7 @@ async function startSock() {
     }
     if (connection === "open") {
       activeSock = sock;
-      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .csc, .cdl, and .chelp");
+      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .csc, .cdl, .cpng, and .chelp");
     }
     if (connection === "close") {
       sock.ev.removeAllListeners();
@@ -317,6 +347,10 @@ async function startSock() {
         handleStickerToMediaCommand(msg, content, targetFormat).catch((e) =>
           console.error(`${cmd} handler error:`, e),
         );
+      } else if (cmd === ".cpng") {
+        handlePdfToPngCommand(msg, content, tokens.slice(1)).catch((e) =>
+          console.error(".cpng handler error:", e),
+        );
       } else if (cmd === ".cdl") {
         const arg1 = tokens[1];
         const arg2 = tokens[2];
@@ -379,7 +413,7 @@ async function handleCdlMenu(msg, menuKey, url) {
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: `❌ Download failed: ${err.message.slice(0, 200)}` },
+      { text: formatUserError(err, "Download failed", "Download failed. Please try again or check the link.") },
       { quoted: msg },
     ).catch(() => {});
   }
@@ -477,7 +511,7 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "", preResol
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: `❌ Download failed: ${err.message.slice(0, 200)}` },
+      { text: formatUserError(err, "Download failed", "Download failed. Please try again or check the link.") },
       { quoted: msg },
     ).catch(() => {});
   } finally {
@@ -531,7 +565,7 @@ async function handleStickerCommand(msg, content, { crop, url }) {
   await react("⏳");
   try {
     if (mediaInfo?.fileLength > MAX_STICKER_BYTES) {
-      throw new Error("Media exceeds 15 MB limit for sticker creation");
+      throw userError("Media exceeds 15 MB limit for sticker creation");
     }
 
     await withJobSlot(async () => {
@@ -545,7 +579,7 @@ async function handleStickerCommand(msg, content, { crop, url }) {
           { logger, reuploadRequest: sock.updateMediaMessage },
         );
         if (mediaBuffer.length > MAX_STICKER_BYTES) {
-          throw new Error("Media exceeds 15 MB limit for sticker creation");
+          throw userError("Media exceeds 15 MB limit for sticker creation");
         }
         stickerBuffer = await createSticker({
           buffer: mediaBuffer,
@@ -569,7 +603,7 @@ async function handleStickerCommand(msg, content, { crop, url }) {
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: `❌ Sticker failed: ${err.message.slice(0, 200)}` },
+      { text: formatUserError(err, "Sticker failed", "Sticker creation failed. Please try again with another image or link.") },
       { quoted: msg },
     ).catch(() => {});
   }
@@ -600,7 +634,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
   let media;
   try {
     if (Number(stickerNode.fileLength || 0) > MAX_STICKER_CONVERT_BYTES) {
-      throw new Error("Sticker exceeds 2 MB limit for conversion");
+      throw userError("Sticker exceeds 2 MB limit for conversion");
     }
 
     const targetMsg = {
@@ -621,7 +655,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
         { logger, reuploadRequest: sock.updateMediaMessage },
       );
       if (stickerBuffer.length > MAX_STICKER_CONVERT_BYTES) {
-        throw new Error("Sticker exceeds 2 MB limit for conversion");
+        throw userError("Sticker exceeds 2 MB limit for conversion");
       }
 
       media = await convertStickerToMedia(stickerBuffer, targetFormat);
@@ -662,7 +696,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: `❌ Conversion failed: ${err.message.slice(0, 200)}` },
+      { text: formatUserError(err, "Conversion failed", "Conversion failed. Please try again.") },
       { quoted: msg },
     ).catch(() => {});
   } finally {
@@ -705,11 +739,156 @@ async function handleStatusCommand(msg, url) {
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: `❌ Download failed: ${err.message.slice(0, 200)}` },
+      { text: formatUserError(err, "Download failed", "Download failed. Please try again or check the link.") },
       { quoted: msg },
     ).catch(() => {});
   } finally {
     if (media?.cleanup) await media.cleanup();
+  }
+}
+
+async function handlePdfToPngCommand(msg, content, rawArgs) {
+  const jid = msg.key.remoteJid;
+  const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
+
+  let parsed;
+  try {
+    parsed = parsePdfArgs(rawArgs);
+  } catch (err) {
+    console.error("Command .cpng args failed:", err.message);
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      { text: formatUserError(err, "PDF conversion failed", "PDF conversion failed. Please try again.") },
+      { quoted: msg },
+    ).catch(() => {});
+    return;
+  }
+
+  let targetMsg = null;
+  let docInfo = extractPdfDocumentNode(content);
+  if (docInfo) {
+    targetMsg = { key: msg.key, message: content };
+  }
+
+  if (!targetMsg) {
+    const contextInfo =
+      content.extendedTextMessage?.contextInfo ||
+      content.imageMessage?.contextInfo ||
+      content.videoMessage?.contextInfo ||
+      content.documentMessage?.contextInfo ||
+      content.stickerMessage?.contextInfo;
+
+    if (contextInfo?.quotedMessage) {
+      const unwrappedQuoted = extractMessageContent(contextInfo.quotedMessage);
+      const quotedDoc = extractPdfDocumentNode(unwrappedQuoted);
+      if (quotedDoc) {
+        docInfo = quotedDoc;
+        targetMsg = {
+          key: {
+            remoteJid: jid,
+            id: contextInfo.stanzaId,
+            participant: contextInfo.participant,
+          },
+          message: unwrappedQuoted,
+        };
+      }
+    }
+  }
+
+  if (!targetMsg && !parsed.url) {
+    await sendSafe(jid, { text: PDF_USAGE }, { quoted: msg }).catch(() => {});
+    return;
+  }
+
+  if (docInfo && !docInfo.isPdf && !parsed.url) {
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      {
+        text: formatUserError(
+          userError("Only PDF files are supported."),
+          "PDF conversion failed",
+          "PDF conversion failed. Please try again.",
+        ),
+      },
+      { quoted: msg },
+    ).catch(() => {});
+    return;
+  }
+
+  const useDocumentMsg = docInfo?.isPdf ? targetMsg : null;
+
+  await react("⏳");
+  let result;
+  try {
+    if (useDocumentMsg && docInfo.fileLength > MAX_PDF_BYTES) {
+      throw userError("PDF exceeds 20 MB limit.");
+    }
+
+    await withJobSlot(async () => {
+      if (useDocumentMsg) {
+        const sock = await getReadySock();
+        const pdfBuffer = await downloadMediaMessage(
+          useDocumentMsg,
+          "buffer",
+          {},
+          { logger, reuploadRequest: sock.updateMediaMessage },
+        );
+        if (pdfBuffer.length > MAX_PDF_BYTES) {
+          throw userError("PDF exceeds 20 MB limit.");
+        }
+        result = await convertPdfToPngs({
+          buffer: pdfBuffer,
+          fileName: docInfo.fileName,
+          pageRange: parsed.pageRange,
+        });
+      } else {
+        result = await convertPdfToPngs({
+          url: parsed.url,
+          pageRange: parsed.pageRange,
+        });
+      }
+
+      console.log(
+        `[.cpng] Sending ${result.pages.length} PNG page(s) (${parsed.asImage ? "image" : "document"}) to ${jid}`,
+      );
+
+      for (let i = 0; i < result.pages.length; i++) {
+        const page = result.pages[i];
+        let caption = `📄 Page ${page.pageNumber}/${result.totalPages}`;
+        if (i === 0 && result.truncated) {
+          const nextEnd = Math.min(result.totalPages, result.endPage + 10);
+          caption = `📄 Page ${page.pageNumber}/${result.totalPages} (Showing first ${result.pages.length} of ${result.totalPages} pages — use .cpng ${result.endPage + 1}-${nextEnd} for more)`;
+        }
+
+        const payload = parsed.asImage
+          ? { image: { url: page.filePath }, caption }
+          : {
+              document: { url: page.filePath },
+              mimetype: "image/png",
+              fileName: page.fileName,
+              caption,
+            };
+
+        await sendSafe(jid, payload, { quoted: msg });
+        if (i < result.pages.length - 1) {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+      }
+    });
+
+    await react("✅");
+  } catch (err) {
+    console.error("Command .cpng failed:", err.message);
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      { text: formatUserError(err, "PDF conversion failed", "PDF conversion failed. Please try again.") },
+      { quoted: msg },
+    ).catch(() => {});
+  } finally {
+    if (result?.cleanup) await result.cleanup();
   }
 }
 

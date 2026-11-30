@@ -10,6 +10,7 @@ import {
   resolvePinterestMedia,
   run,
   TEMP_ROOT,
+  userError,
 } from './downloader.js';
 
 const MAX_FETCH_BYTES = 15 * 1024 * 1024; // 15 MB download ceiling
@@ -96,7 +97,7 @@ export async function fetchImageFromUrl(url, jobDir) {
       try {
         const srcVid = vidMedia.filePath || vidMedia.slides?.[0];
         if (!srcVid) {
-          throw new Error('Could not extract video stream from Pinterest Pin');
+          throw userError('Could not extract video stream from Pinterest Pin');
         }
         const inputPath = path.join(jobDir, `source${path.extname(srcVid) || '.mp4'}`);
         await fs.promises.copyFile(srcVid, inputPath);
@@ -131,7 +132,7 @@ export async function fetchImageFromUrl(url, jobDir) {
       const location = res.headers.get('location');
       res.body?.cancel?.().catch(() => {});
       if (!location || hop === MAX_REDIRECTS) {
-        throw new Error('Too many or invalid redirects');
+        throw userError('Too many or invalid redirects');
       }
       currentUrl = new URL(location, parsed).toString();
       continue;
@@ -158,7 +159,7 @@ export async function fetchImageFromUrl(url, jobDir) {
         try {
           const srcVid = vidMedia.filePath || vidMedia.slides?.[0];
           if (!srcVid) {
-            throw new Error('Could not extract video stream from page');
+            throw userError('Could not extract video stream from page');
           }
           const inputPath = path.join(jobDir, `source${path.extname(srcVid) || '.mp4'}`);
           await fs.promises.copyFile(srcVid, inputPath);
@@ -172,16 +173,16 @@ export async function fetchImageFromUrl(url, jobDir) {
         return fetchImageFromUrl(pageMeta.images[0], jobDir);
       }
     }
-    throw new Error('URL does not point to a supported image (JPEG, PNG, WebP, or GIF)');
+    throw userError('URL does not point to a supported image (JPEG, PNG, WebP, or GIF)');
   }
 
   const contentLength = Number(res.headers.get('content-length') || 0);
   if (contentLength > MAX_FETCH_BYTES) {
-    throw new Error('Image exceeds the 15 MB size limit');
+    throw userError('Image exceeds the 15 MB size limit');
   }
 
   if (!res.body) {
-    throw new Error('Empty response body from image URL');
+    throw userError('Empty response body from image URL');
   }
 
   const chunks = [];
@@ -189,7 +190,7 @@ export async function fetchImageFromUrl(url, jobDir) {
   for await (const chunk of res.body) {
     totalBytes += chunk.byteLength;
     if (totalBytes > MAX_FETCH_BYTES) {
-      throw new Error('Image exceeds the 15 MB size limit');
+      throw userError('Image exceeds the 15 MB size limit');
     }
     chunks.push(Buffer.from(chunk));
   }
@@ -348,7 +349,7 @@ export async function createSticker({
       inputPath = fetched.inputPath;
       animated = fetched.isAnimated;
     } else {
-      throw new Error('No media buffer or image URL provided');
+      throw userError('No media buffer or image URL provided');
     }
 
     const outputPath = path.join(jobDir, 'sticker.webp');
@@ -358,7 +359,7 @@ export async function createSticker({
     const finalBuffer = await addStickerExif(rawWebp, { packName, author });
     const maxBytes = (animated ? 500 : 100) * 1024;
     if (finalBuffer.length > maxBytes) {
-      throw new Error('Sticker is too complex to fit under WhatsApp size limit');
+      throw userError('Sticker is too complex to fit under WhatsApp size limit');
     }
     return finalBuffer;
   } finally {
@@ -375,13 +376,13 @@ export async function createSticker({
  */
 export async function convertStickerToMedia(stickerBuffer, targetFormat) {
   if (!Buffer.isBuffer(stickerBuffer) || stickerBuffer.length === 0) {
-    throw new Error('Empty or invalid sticker buffer');
+    throw userError('Empty or invalid sticker buffer');
   }
   if (stickerBuffer.length > MAX_STICKER_CONVERT_BYTES) {
-    throw new Error('Sticker exceeds the 2 MB conversion size limit');
+    throw userError('Sticker exceeds the 2 MB conversion size limit');
   }
   if (targetFormat !== 'img' && targetFormat !== 'vid' && targetFormat !== 'gif') {
-    throw new Error(`Unsupported target format: ${targetFormat}`);
+    throw userError(`Unsupported target format: ${targetFormat}`);
   }
 
   const jobDir = path.join(TEMP_ROOT, `st2media_${crypto.randomUUID()}`);
@@ -394,7 +395,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     await img.load(stickerBuffer);
 
     if (img.width > 2048 || img.height > 2048) {
-      throw new Error('Sticker dimensions exceed 2048x2048 safety cap');
+      throw userError('Sticker dimensions exceed 2048x2048 safety cap');
     }
 
     if (targetFormat === 'img') {
@@ -423,7 +424,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     }
 
     if (!img.hasAnim || !img.anim?.frames?.length) {
-      throw new Error('This is a static sticker. Use .cimg to convert it to an image.');
+      throw userError('This is a static sticker. Use .cimg to convert it to an image.');
     }
 
     const rawFrames = img.anim.frames.slice(0, MAX_ANIMATED_FRAMES);
@@ -443,7 +444,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     }
 
     if (extracted.length === 0) {
-      throw new Error('Failed to extract frames from animated sticker');
+      throw userError('Failed to extract frames from animated sticker');
     }
 
     const loops =

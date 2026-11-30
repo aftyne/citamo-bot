@@ -1,11 +1,13 @@
 # Production image for citamo-bot (Node 24 + FFmpeg + yt-dlp in native Python venv)
 FROM node:24-slim
 
-# System dependencies: ffmpeg/ffprobe for transcoding, python3-venv for yt-dlp (noexec /tmp safe)
+# System dependencies: ffmpeg/ffprobe, poppler-utils (pdftoppm/pdfinfo), fonts, python3-venv for yt-dlp (noexec /tmp safe)
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       ca-certificates \
       ffmpeg \
+      fonts-dejavu-core \
+      poppler-utils \
       python3 \
       python3-venv \
     && rm -rf /var/lib/apt/lists/*
@@ -25,7 +27,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 # Copy bot source files
-COPY --chown=node:node index.js downloader.js sticker.js ./
+COPY --chown=node:node index.js downloader.js sticker.js pdf.js ./
 
 # Pre-create mount points owned by non-root `node` (UID/GID 1000)
 RUN mkdir -p /app/auth_info_baileys /app/temp && \

@@ -22,6 +22,7 @@ import {
   resolveTikTokUrl,
   run,
   TEMP_ROOT,
+  userError,
 } from './downloader.js';
 import { convertStickerToMedia, createSticker } from './sticker.js';
 
@@ -590,7 +591,34 @@ console.log('\n=== Test 7: NSFW blocker, IP-grabber defense, raw-IP block & doma
     else process.env.YTDLP_COOKIES_FROM_BROWSER = prevCookiesBrowser;
     await fs.promises.rm(cookieTmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
-  console.log('[Test 7] PASS (NSFW blocker, anti-IP-grabber, domain allowlist, metadata filter & cookie arg safety verified)');
+  // 7f: Sensitive stderr/paths masked from user-facing errors while preserved in rawStderr for logs
+  let maskedErr = null;
+  try {
+    await run(process.execPath, [
+      '-e',
+      "console.error(\"OSError: [Errno 30] Read-only file system: '/run/secrets/cookies.txt'\"); process.exit(1);",
+    ]);
+  } catch (err) {
+    maskedErr = err;
+  }
+  if (!maskedErr || maskedErr.isUserSafe === true) {
+    fail('Test 7f expected run() failure to NOT be marked isUserSafe');
+  }
+  if (
+    maskedErr.message.includes('/run/secrets/cookies.txt') ||
+    maskedErr.message.includes('OSError') ||
+    maskedErr.message.includes('Read-only')
+  ) {
+    fail(`Test 7f leaked sensitive stderr in err.message: ${maskedErr.message}`);
+  }
+  if (!maskedErr.rawStderr?.includes('/run/secrets/cookies.txt')) {
+    fail('Test 7f expected full stderr to remain available in err.rawStderr for server logs');
+  }
+  if (userError('Blocked private or local URL').isUserSafe !== true) {
+    fail('Test 7f expected userError() to set isUserSafe === true');
+  }
+
+  console.log('[Test 7] PASS (NSFW blocker, anti-IP-grabber, domain allowlist, metadata filter, cookie arg & error-masking safety verified)');
 }
 
 // ---------------------------------------------------------------------------

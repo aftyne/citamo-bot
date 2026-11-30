@@ -13,4 +13,5 @@ cookies.txt
 *.part
 *.ytdl
 test-downloader.js
+test-pdf.js
 *.md
