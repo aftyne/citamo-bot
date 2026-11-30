@@ -87,7 +87,12 @@ export async function isAnimatedMedia(filePath, mimeHint = '') {
  * Safely fetch an image/GIF from an http(s) URL with a 15s timeout and 15 MB ceiling.
  * @returns {Promise<{ inputPath: string, isAnimated: boolean }>}
  */
-export async function fetchImageFromUrl(url, jobDir) {
+export async function fetchImageFromUrl(
+  url,
+  jobDir,
+  depth = 0,
+  { allowLoopbackForTests = false } = {},
+) {
   let currentUrl = url;
 
   if (isPinterestUrl(currentUrl) && !/\.(jpe?g|png|webp|gif)(\?|$)/i.test(currentUrl)) {
@@ -116,7 +121,7 @@ export async function fetchImageFromUrl(url, jobDir) {
   let res;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    parsed = await assertSafePublicUrl(currentUrl);
+    parsed = await assertSafePublicUrl(currentUrl, { allowLoopbackForTests });
     res = await fetch(currentUrl, {
       redirect: 'manual',
       referrerPolicy: 'no-referrer',
@@ -141,6 +146,7 @@ export async function fetchImageFromUrl(url, jobDir) {
   }
 
   if (!res.ok) {
+    res.body?.cancel?.().catch(() => {});
     throw new Error(`Failed to fetch image URL (HTTP ${res.status})`);
   }
 
@@ -169,15 +175,17 @@ export async function fetchImageFromUrl(url, jobDir) {
           await vidMedia.cleanup?.();
         }
       }
-      if (pageMeta?.images?.length > 0 && pageMeta.images[0] !== currentUrl) {
-        return fetchImageFromUrl(pageMeta.images[0], jobDir);
+      if (depth < 1 && pageMeta?.images?.length > 0 && pageMeta.images[0] !== currentUrl) {
+        return fetchImageFromUrl(pageMeta.images[0], jobDir, depth + 1, { allowLoopbackForTests });
       }
     }
+    res.body?.cancel?.().catch(() => {});
     throw userError('URL does not point to a supported image (JPEG, PNG, WebP, or GIF)');
   }
 
   const contentLength = Number(res.headers.get('content-length') || 0);
   if (contentLength > MAX_FETCH_BYTES) {
+    res.body?.cancel?.().catch(() => {});
     throw userError('Image exceeds the 15 MB size limit');
   }
 
@@ -190,6 +198,7 @@ export async function fetchImageFromUrl(url, jobDir) {
   for await (const chunk of res.body) {
     totalBytes += chunk.byteLength;
     if (totalBytes > MAX_FETCH_BYTES) {
+      res.body?.cancel?.().catch(() => {});
       throw userError('Image exceeds the 15 MB size limit');
     }
     chunks.push(Buffer.from(chunk));

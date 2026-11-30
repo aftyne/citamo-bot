@@ -139,7 +139,6 @@ export const ALLOWED_MEDIA_DOMAINS = [
   "fbcdn.net",
   "twitter.com",
   "x.com",
-  "t.co",
   "twimg.com",
   "fxtwitter.com",
   "vxtwitter.com",
@@ -240,6 +239,10 @@ export function userError(message, extra = {}) {
   return Object.assign(err, extra);
 }
 
+export function redactUrlCredentials(text) {
+  return String(text || "").replace(/(https?|socks[45]h?):\/\/[^@\s/]+@/gi, "$1://[REDACTED]@");
+}
+
 export function assertSafeContentMetadata(title = "", ageLimit = 0) {
   if (
     (typeof ageLimit === "number" && ageLimit >= 18) ||
@@ -286,7 +289,7 @@ export function run(cmd, args, timeoutMs = TIMEOUT_MS) {
         }
         if (err) {
           if (!(cmd === "yt-dlp" && /No video formats found/i.test(stderr || ""))) {
-            console.error(`[downloader] ${cmd} error:`, stderr || err.message);
+            console.error(`[downloader] ${cmd} error:`, redactUrlCredentials(stderr || err.message));
           }
           if (
             /Sign in to confirm your age|age-restricted|inappropriate for some users|does not pass filter/i.test(
@@ -488,21 +491,36 @@ function matchTikTokPhotoId(rawUrl) {
   }
 }
 
+const SHORTENER_HOSTS = new Set([
+  "tiktok.com",
+  "vm.tiktok.com",
+  "vt.tiktok.com",
+  "pin.it",
+  "fb.watch",
+  "redd.it",
+  "on.soundcloud.com",
+  "youtu.be",
+]);
+
 /**
- * Safely resolve TikTok shortlinks (vt.tiktok.com, vm.tiktok.com, etc.) with
+ * Safely resolve TikTok and other shortlinks (vt.tiktok.com, vm.tiktok.com, pin.it, fb.watch, etc.) with
  * manual redirect hops validated by assertSafePublicUrl, and detect /photo/<id> mode.
  * @returns {Promise<{ canonicalUrl: string, isPhotoMode: boolean, photoId: string | null }>}
  */
-export async function resolveTikTokUrl(url) {
-  let currentParsed = await assertSafePublicUrl(url);
-  const host = currentParsed.hostname.toLowerCase().replace(/^www\./, "");
-  const isTikTok = host === "tiktok.com" || host.endsWith(".tiktok.com");
+export async function resolveTikTokUrl(url, { allowLoopbackForTests = false } = {}) {
+  let currentParsed = await assertSafePublicUrl(url, { allowLoopbackForTests });
+  const rawHost = currentParsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const host = rawHost.replace(/^www\./, "");
+  const isShortener =
+    SHORTENER_HOSTS.has(host) ||
+    host.endsWith(".tiktok.com") ||
+    (allowLoopbackForTests && (host === "localhost" || host === "127.0.0.1"));
 
   const initialPhotoId = matchTikTokPhotoId(url);
   if (initialPhotoId) {
     return { canonicalUrl: url, isPhotoMode: true, photoId: initialPhotoId };
   }
-  if (!isTikTok) {
+  if (!isShortener) {
     return { canonicalUrl: url, isPhotoMode: false, photoId: null };
   }
 
@@ -510,7 +528,7 @@ export async function resolveTikTokUrl(url) {
   try {
     for (let hop = 0; hop <= CAROUSEL_MAX_REDIRECTS; hop++) {
       if (hop > 0) {
-        currentParsed = await assertSafePublicUrl(currentUrl);
+        currentParsed = await assertSafePublicUrl(currentUrl, { allowLoopbackForTests });
       }
       const hopPhotoId = matchTikTokPhotoId(currentUrl);
       if (hopPhotoId) {
@@ -530,7 +548,9 @@ export async function resolveTikTokUrl(url) {
       if ([301, 302, 303, 307, 308].includes(res.status)) {
         const location = res.headers.get("location");
         res.body?.cancel?.().catch(() => {});
-        if (!location || hop === CAROUSEL_MAX_REDIRECTS) break;
+        if (!location || hop === CAROUSEL_MAX_REDIRECTS) {
+          throw userError("Too many or invalid redirects");
+        }
         currentUrl = new URL(location, currentParsed).toString();
         continue;
       }
@@ -539,7 +559,7 @@ export async function resolveTikTokUrl(url) {
       break;
     }
   } catch (err) {
-    if (err?.isContentBlock || /Blocked|Unsupported|Raw IP/i.test(err?.message)) {
+    if (err?.isUserSafe || err?.isContentBlock || /Blocked|Unsupported|Raw IP/i.test(err?.message)) {
       throw err;
     }
   }
@@ -588,7 +608,7 @@ export async function extractTikTokPhotoCarousel(url) {
     }
 
     if (res?.ok) {
-      const html = await res.text();
+      const html = await readBoundedHtml(res, 2 * 1024 * 1024);
       const match = html.match(
         /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/i,
       );
@@ -627,6 +647,9 @@ export async function extractTikTokPhotoCarousel(url) {
         }
       }
     }
+    if (!res?.ok) {
+      res?.body?.cancel?.().catch(() => {});
+    }
   } catch (err) {
     if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
       throw err;
@@ -638,6 +661,7 @@ export async function extractTikTokPhotoCarousel(url) {
     const apiUrl = `https://www.tikwm.com/api/?url=${encodeURIComponent(canonicalUrl)}`;
     await assertSafePublicUrl(apiUrl);
     const res = await fetch(apiUrl, {
+      redirect: "manual",
       referrerPolicy: "no-referrer",
       signal: AbortSignal.timeout(12_000),
       headers: {
@@ -646,7 +670,8 @@ export async function extractTikTokPhotoCarousel(url) {
       },
     });
     if (res.ok) {
-      const json = await res.json();
+      const bodyText = await readBoundedHtml(res, MAX_HTML_BYTES);
+      const json = JSON.parse(bodyText);
       const images = json?.data?.images;
       if (Array.isArray(images) && images.length > 0) {
         const rawTitle = String(json.data.title || "TikTok Photo Carousel").trim();
@@ -667,6 +692,8 @@ export async function extractTikTokPhotoCarousel(url) {
           };
         }
       }
+    } else {
+      res.body?.cancel?.().catch(() => {});
     }
   } catch (err) {
     if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
@@ -1543,6 +1570,7 @@ async function downloadSafeBinary(url, destPath, maxBytes) {
 
     if ([301, 302, 303, 307, 308].includes(res.status)) {
       const location = res.headers.get("location");
+      res.body?.cancel?.().catch(() => {});
       if (!location || hop === CAROUSEL_MAX_REDIRECTS) {
         throw userError("Too many or invalid redirects while fetching carousel asset");
       }
@@ -1553,25 +1581,41 @@ async function downloadSafeBinary(url, destPath, maxBytes) {
   }
 
   if (!res.ok || !res.body) {
-    throw new Error(`Failed to fetch carousel asset (HTTP ${res.status})`);
+    res?.body?.cancel?.().catch(() => {});
+    throw new Error(`Failed to fetch carousel asset (HTTP ${res?.status ?? "unknown"})`);
   }
 
   const contentLength = Number(res.headers.get("content-length") || 0);
   if (contentLength > maxBytes) {
+    res.body?.cancel?.().catch(() => {});
     throw userError("Carousel asset exceeds maximum allowed size");
   }
 
-  const chunks = [];
+  const writer = fs.createWriteStream(destPath);
   let totalBytes = 0;
-  for await (const chunk of res.body) {
-    totalBytes += chunk.byteLength;
-    if (totalBytes > maxBytes) {
-      throw userError("Carousel asset exceeds maximum allowed size");
+  try {
+    for await (const chunk of res.body) {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        throw userError("Carousel asset exceeds maximum allowed size");
+      }
+      if (!writer.write(chunk)) {
+        await new Promise((resolve, reject) => {
+          writer.once("drain", resolve);
+          writer.once("error", reject);
+        });
+      }
     }
-    chunks.push(Buffer.from(chunk));
+    await new Promise((resolve, reject) => {
+      writer.end(resolve);
+      writer.once("error", reject);
+    });
+  } catch (err) {
+    res.body?.cancel?.().catch(() => {});
+    writer.destroy();
+    throw err;
   }
 
-  await fs.promises.writeFile(destPath, Buffer.concat(chunks));
   return destPath;
 }
 

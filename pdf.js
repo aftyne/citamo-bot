@@ -57,8 +57,11 @@ export function parsePdfInfo(stdout = "") {
   const pagesMatch = String(stdout).match(/^Pages:\s*(\d+)/im);
   const totalPages = pagesMatch ? Number(pagesMatch[1]) : 0;
 
-  const sizeMatch = String(stdout).match(/^Page size:\s*([\d.]+)\s*x\s*([\d.]+)\s*pts/im);
-  const maxEdgePts = sizeMatch ? Math.max(Number(sizeMatch[1]), Number(sizeMatch[2])) : 0;
+  let maxEdgePts = 0;
+  const sizeRegex = /^Page(?:\s+\d+)?\s+size:\s*([\d.]+)\s*x\s*([\d.]+)\s*pts/gim;
+  for (const m of String(stdout).matchAll(sizeRegex)) {
+    maxEdgePts = Math.max(maxEdgePts, Number(m[1]), Number(m[2]));
+  }
 
   return { totalPages, maxEdgePts };
 }
@@ -250,7 +253,17 @@ export async function convertPdfToPngs({
     const { totalPages, maxEdgePts } = parsePdfInfo(infoOut);
     const { start, end, truncated } = resolvePageRange(totalPages, pageRange);
 
-    const estMaxPx = maxEdgePts ? (maxEdgePts / 72) * PDF_RENDER_DPI : 0;
+    let effectiveMaxEdgePts = maxEdgePts;
+    if (start > 1 || end > 1) {
+      const rangeInfoOut = await runPoppler(
+        "pdfinfo",
+        ["-f", String(start), "-l", String(end), inputPath],
+        PDFINFO_TIMEOUT_MS,
+      );
+      effectiveMaxEdgePts = Math.max(effectiveMaxEdgePts, parsePdfInfo(rangeInfoOut).maxEdgePts);
+    }
+
+    const estMaxPx = effectiveMaxEdgePts ? (effectiveMaxEdgePts / 72) * PDF_RENDER_DPI : 0;
     const scaleArgs =
       estMaxPx > MAX_RENDER_EDGE_PX
         ? ["-scale-to", String(MAX_RENDER_EDGE_PX)]

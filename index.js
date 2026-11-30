@@ -26,10 +26,15 @@ import { convertPdfToPngs, parsePdfArgs, MAX_PDF_BYTES } from "./pdf.js";
 const INLINE_LIMIT_MB = 50;
 const MAX_STICKER_BYTES = 15 * 1024 * 1024;
 const MAX_CONCURRENT_JOBS = 2;
+const MAX_QUEUED_JOBS = 10;
+const MAX_PENDING_MENUS = 100;
+const JOB_COOLDOWN_MS = 5_000;
+const MAX_COOLDOWN_ENTRIES = 500;
 const RECONNECT_DELAY_MS = 3000;
 const MENU_TTL_MS = 120_000; // 2-minute TTL for .cdl interactive selection menus
 const HELP_COOLDOWN_MS = 10_000; // 10-second per-chat cooldown for .chelp / .menu
 const MAX_SENT_IDS = 200;
+const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl"]);
 const C_USAGE = "Usage: Send .c <url> to download an HD video.";
 const CS_USAGE =
   "Usage: Send .cs <url> to download a Status HD video (auto-splits >60s).";
@@ -84,12 +89,42 @@ function rememberSentId(id) {
 // Per-chat cooldown store for .chelp / .menu keyed by `remoteJid`
 const helpCooldowns = new Map();
 
+// Bounded per-sender cooldown store for heavy media/PDF commands
+const jobCooldowns = new Map();
+
+function checkJobRateLimit(senderJid) {
+  const now = Date.now();
+  const entry = jobCooldowns.get(senderJid);
+  if (entry && now - entry.at < JOB_COOLDOWN_MS) {
+    const shouldWarn = !entry.warned;
+    entry.warned = true;
+    return { limited: true, shouldWarn };
+  }
+  if (!jobCooldowns.has(senderJid) && jobCooldowns.size >= MAX_COOLDOWN_ENTRIES) {
+    const oldest = jobCooldowns.keys().next().value;
+    jobCooldowns.delete(oldest);
+  }
+  const timer = setTimeout(() => {
+    const cur = jobCooldowns.get(senderJid);
+    if (cur && cur.at === now) jobCooldowns.delete(senderJid);
+  }, JOB_COOLDOWN_MS);
+  timer.unref?.();
+  jobCooldowns.set(senderJid, { at: now, warned: false });
+  return { limited: false, shouldWarn: false };
+}
+
 // Pending .cdl interactive menus keyed by `${remoteJid}_${senderJid}`
 const pendingCdlMenus = new Map();
 
 function setPendingCdlMenu(menuKey, data) {
   const existing = pendingCdlMenus.get(menuKey);
   if (existing?.timer) clearTimeout(existing.timer);
+  if (!existing && pendingCdlMenus.size >= MAX_PENDING_MENUS) {
+    const oldestKey = pendingCdlMenus.keys().next().value;
+    const oldest = pendingCdlMenus.get(oldestKey);
+    if (oldest?.timer) clearTimeout(oldest.timer);
+    pendingCdlMenus.delete(oldestKey);
+  }
 
   const timer = setTimeout(() => {
     pendingCdlMenus.delete(menuKey);
@@ -114,6 +149,9 @@ function formatUserError(err, prefix, fallback) {
 
 async function withJobSlot(fn) {
   if (activeJobs >= MAX_CONCURRENT_JOBS) {
+    if (waitQueue.length >= MAX_QUEUED_JOBS) {
+      throw userError("Bot is busy right now. Please try again in a moment.");
+    }
     await new Promise((resolve) => waitQueue.push(resolve));
   }
   activeJobs++;
@@ -126,6 +164,33 @@ async function withJobSlot(fn) {
       next();
     }
   }
+}
+
+async function downloadMediaCapped(targetMsg, maxBytes, limitMsg) {
+  const sock = await getReadySock();
+  const stream = await downloadMediaMessage(
+    targetMsg,
+    "stream",
+    {},
+    { logger, reuploadRequest: sock.updateMediaMessage },
+  );
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    for await (const chunk of stream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        stream.destroy();
+        throw userError(limitMsg);
+      }
+      chunks.push(buf);
+    }
+  } catch (err) {
+    stream.destroy();
+    throw err;
+  }
+  return Buffer.concat(chunks);
 }
 
 /**
@@ -320,6 +385,20 @@ async function startSock() {
 
       const tokens = trimmed.split(/\s+/);
       const cmd = tokens[0]?.toLowerCase();
+
+      if (HEAVY_COMMANDS.has(cmd)) {
+        const { limited, shouldWarn } = checkJobRateLimit(senderJid);
+        if (limited) {
+          if (shouldWarn) {
+            sendSafe(
+              remoteJid,
+              { text: "⏳ Please wait a few seconds before sending another request." },
+              { quoted: msg },
+            ).catch(() => {});
+          }
+          continue;
+        }
+      }
 
       if (cmd === ".c") {
         const url = tokens[1];
@@ -571,16 +650,11 @@ async function handleStickerCommand(msg, content, { crop, url }) {
     await withJobSlot(async () => {
       let stickerBuffer;
       if (targetMsg) {
-        const sock = await getReadySock();
-        const mediaBuffer = await downloadMediaMessage(
+        const mediaBuffer = await downloadMediaCapped(
           targetMsg,
-          "buffer",
-          {},
-          { logger, reuploadRequest: sock.updateMediaMessage },
+          MAX_STICKER_BYTES,
+          "Media exceeds 15 MB limit for sticker creation",
         );
-        if (mediaBuffer.length > MAX_STICKER_BYTES) {
-          throw userError("Media exceeds 15 MB limit for sticker creation");
-        }
         stickerBuffer = await createSticker({
           buffer: mediaBuffer,
           mime: mediaInfo.mime,
@@ -647,16 +721,11 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
     };
 
     await withJobSlot(async () => {
-      const sock = await getReadySock();
-      const stickerBuffer = await downloadMediaMessage(
+      const stickerBuffer = await downloadMediaCapped(
         targetMsg,
-        "buffer",
-        {},
-        { logger, reuploadRequest: sock.updateMediaMessage },
+        MAX_STICKER_CONVERT_BYTES,
+        "Sticker exceeds 2 MB limit for conversion",
       );
-      if (stickerBuffer.length > MAX_STICKER_CONVERT_BYTES) {
-        throw userError("Sticker exceeds 2 MB limit for conversion");
-      }
 
       media = await convertStickerToMedia(stickerBuffer, targetFormat);
 
@@ -828,16 +897,11 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
 
     await withJobSlot(async () => {
       if (useDocumentMsg) {
-        const sock = await getReadySock();
-        const pdfBuffer = await downloadMediaMessage(
+        const pdfBuffer = await downloadMediaCapped(
           useDocumentMsg,
-          "buffer",
-          {},
-          { logger, reuploadRequest: sock.updateMediaMessage },
+          MAX_PDF_BYTES,
+          "PDF exceeds 20 MB limit.",
         );
-        if (pdfBuffer.length > MAX_PDF_BYTES) {
-          throw userError("PDF exceeds 20 MB limit.");
-        }
         result = await convertPdfToPngs({
           buffer: pdfBuffer,
           fileName: docInfo.fileName,
