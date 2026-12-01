@@ -157,6 +157,26 @@ const ALLOWED_AUDIO_MIMES = new Map([
 
 const ALLOWED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
 
+const VIDEO_PLATFORM_HOSTS = [
+  'youtube.com',
+  'youtu.be',
+  'tiktok.com',
+  'vm.tiktok.com',
+  'vt.tiktok.com',
+  'instagram.com',
+  'facebook.com',
+  'fb.watch',
+  'twitter.com',
+  'x.com',
+  'reddit.com',
+  'redd.it',
+  'vimeo.com',
+  'dailymotion.com',
+  'twitch.tv',
+  'bilibili.com',
+  'streamable.com',
+];
+
 const FIT_FILTER =
   'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
 const CROP_FILTER =
@@ -218,8 +238,10 @@ export async function isAnimatedMedia(filePath, mimeHint = '') {
  * rejects unsafe FFmpeg demuxers, enforces 8192px / 32 MP decompression-bomb caps,
  * and returns animation + audio stream metadata.
  */
-async function probeStickerMedia(filePath, mimeHint = '') {
-  await assertSafeLocalMediaHeader(filePath);
+async function probeStickerMedia(filePath, mimeHint = '', { skipHeaderCheck = false } = {}) {
+  if (!skipHeaderCheck) {
+    await assertSafeLocalMediaHeader(filePath);
+  }
 
   const lowerMime = (mimeHint || '').split(';')[0].trim().toLowerCase();
   const ext = path.extname(filePath).toLowerCase();
@@ -261,14 +283,7 @@ async function probeStickerMedia(filePath, mimeHint = '') {
     parsed = JSON.parse(out);
   } catch (err) {
     if (err?.isUserSafe) throw err;
-    return {
-      formatName: '',
-      width: 0,
-      height: 0,
-      hasAudio: false,
-      audioDurationSec: 0,
-      isAnimated: hintAnimated,
-    };
+    throw userError('Unsupported or unreadable media file.');
   }
 
   const formatName = String(parsed.format?.format_name || '').toLowerCase();
@@ -281,6 +296,9 @@ async function probeStickerMedia(filePath, mimeHint = '') {
   const videoStream = streams.find((s) => s.codec_type === 'video');
   const width = Number(videoStream?.width || 0);
   const height = Number(videoStream?.height || 0);
+  if (!videoStream || width <= 0 || height <= 0) {
+    throw userError('Unsupported or unreadable media file.');
+  }
   if (
     width > MAX_STICKER_INPUT_EDGE ||
     height > MAX_STICKER_INPUT_EDGE ||
@@ -315,7 +333,7 @@ export async function fetchImageFromUrl(
   url,
   jobDir,
   depth = 0,
-  { allowLoopbackForTests = false } = {},
+  { allowLoopbackForTests = false, skipAnimatedProbe = false } = {},
 ) {
   let currentUrl = url;
 
@@ -330,8 +348,8 @@ export async function fetchImageFromUrl(
         }
         const inputPath = path.join(jobDir, `source${path.extname(srcVid) || '.mp4'}`);
         await fs.promises.copyFile(srcVid, inputPath);
-        const isAnimated = await isAnimatedMedia(inputPath, 'video/mp4');
-        return { inputPath, isAnimated };
+        const isAnimated = skipAnimatedProbe ? false : await isAnimatedMedia(inputPath, 'video/mp4');
+        return { inputPath, isAnimated, contentType: 'video/mp4' };
       } finally {
         await vidMedia.cleanup?.();
       }
@@ -381,8 +399,14 @@ export async function fetchImageFromUrl(
   const hasValidExt = ALLOWED_IMAGE_EXTS.has(urlExt);
 
   if (!extFromMime && !hasValidExt) {
+    res.body?.cancel?.().catch(() => {});
     if (contentType === 'text/html') {
-      res.body?.cancel?.().catch(() => {});
+      const bareHost = parsed.hostname.replace(/^www\./i, '').replace(/\.+$/, '').toLowerCase();
+      if (VIDEO_PLATFORM_HOSTS.some((h) => bareHost === h || bareHost.endsWith(`.${h}`))) {
+        throw userError(
+          'This link is a video page, not a direct image. Use .cscs <url> to make a sticker with sound, or send/reply to an image/video directly.',
+        );
+      }
       const pageMeta = await resolvePinterestMedia(currentUrl);
       if (pageMeta?.kind === 'video') {
         const vidMedia = await downloadVideo(pageMeta.canonicalUrl || currentUrl);
@@ -393,17 +417,19 @@ export async function fetchImageFromUrl(
           }
           const inputPath = path.join(jobDir, `source${path.extname(srcVid) || '.mp4'}`);
           await fs.promises.copyFile(srcVid, inputPath);
-          const isAnimated = await isAnimatedMedia(inputPath, 'video/mp4');
-          return { inputPath, isAnimated };
+          const isAnimated = skipAnimatedProbe ? false : await isAnimatedMedia(inputPath, 'video/mp4');
+          return { inputPath, isAnimated, contentType: 'video/mp4' };
         } finally {
           await vidMedia.cleanup?.();
         }
       }
       if (depth < 1 && pageMeta?.images?.length > 0 && pageMeta.images[0] !== currentUrl) {
-        return fetchImageFromUrl(pageMeta.images[0], jobDir, depth + 1, { allowLoopbackForTests });
+        return fetchImageFromUrl(pageMeta.images[0], jobDir, depth + 1, {
+          allowLoopbackForTests,
+          skipAnimatedProbe,
+        });
       }
     }
-    res.body?.cancel?.().catch(() => {});
     throw userError('URL does not point to a supported image (JPEG, PNG, WebP, or GIF)');
   }
 
@@ -445,8 +471,8 @@ export async function fetchImageFromUrl(
     throw err;
   }
 
-  const isAnimated = await isAnimatedMedia(inputPath, contentType);
-  return { inputPath, isAnimated };
+  const isAnimated = skipAnimatedProbe ? false : await isAnimatedMedia(inputPath, contentType);
+  return { inputPath, isAnimated, contentType };
 }
 
 /**
@@ -629,9 +655,9 @@ export async function createSticker({
       const probe = await probeStickerMedia(inputPath, normMime);
       if (!animated) animated = probe.isAnimated;
     } else if (url) {
-      const fetched = await fetchImageFromUrl(url, jobDir);
+      const fetched = await fetchImageFromUrl(url, jobDir, 0, { skipAnimatedProbe: true });
       inputPath = fetched.inputPath;
-      const probe = await probeStickerMedia(inputPath);
+      const probe = await probeStickerMedia(inputPath, fetched.contentType);
       animated = fetched.isAnimated || probe.isAnimated;
     } else {
       throw userError('No media buffer or image URL provided');
@@ -724,6 +750,9 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     for (let i = 0; i < rawFrames.length; i++) {
       if (cycleDuration >= MAX_OUTPUT_DURATION_SEC && extracted.length > 0) break;
       const frame = rawFrames[i];
+      if (Number(frame.width || 0) > 2048 || Number(frame.height || 0) > 2048) {
+        throw userError('Sticker dimensions exceed 2048x2048 safety cap');
+      }
       const delayMs = Math.min(1000, Math.max(20, Number(frame.delay) || 66));
       const delaySec = Number((delayMs / 1000).toFixed(3));
       const baseName = `frame_${String(i).padStart(3, '0')}`;
@@ -785,19 +814,24 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
       await run('ffmpeg', encodeArgs, STICKER_FFMPEG_TIMEOUT_MS);
     } catch {
       // Fallback: decode single-frame WebPs to PNG if mixed VP8/VP8L chunks fail in concat demuxer
-      for (const item of extracted) {
-        await run(
-          'ffmpeg',
-          [
-            '-y',
-            ...FFMPEG_SAFE_INPUT_PROTOCOLS,
-            '-i', path.join(jobDir, item.webpFile),
-            '-frames:v', '1',
-            path.join(jobDir, `${item.baseName}.png`),
-          ],
-          STICKER_FFMPEG_TIMEOUT_MS,
-        );
-      }
+      let frameCursor = 0;
+      const frameWorker = async () => {
+        while (frameCursor < extracted.length) {
+          const item = extracted[frameCursor++];
+          await run(
+            'ffmpeg',
+            [
+              '-y',
+              ...FFMPEG_SAFE_INPUT_PROTOCOLS,
+              '-i', path.join(jobDir, item.webpFile),
+              '-frames:v', '1',
+              path.join(jobDir, `${item.baseName}.png`),
+            ],
+            STICKER_FFMPEG_TIMEOUT_MS,
+          );
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, extracted.length) }, () => frameWorker()));
       await fs.promises.writeFile(framesTxtPath, buildConcatManifest('png'));
       await run('ffmpeg', encodeArgs, STICKER_FFMPEG_TIMEOUT_MS);
     }
@@ -818,8 +852,10 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
  * Probe whether a media file contains an audio stream and its duration in seconds.
  * @returns {Promise<{ hasAudio: boolean, durationSec: number }>}
  */
-export async function probeAudioStream(filePath) {
-  await assertSafeLocalMediaHeader(filePath);
+export async function probeAudioStream(filePath, { skipHeaderCheck = false } = {}) {
+  if (!skipHeaderCheck) {
+    await assertSafeLocalMediaHeader(filePath);
+  }
   try {
     const out = await run(
       'ffprobe',
@@ -948,8 +984,9 @@ export async function createSoundSticker({
       resolvedVisualPath = path.join(jobDir, `visual${safeExt}`);
       await fs.promises.writeFile(resolvedVisualPath, visualBuffer);
     } else if (visualUrl) {
-      const fetched = await fetchImageFromUrl(visualUrl, jobDir);
+      const fetched = await fetchImageFromUrl(visualUrl, jobDir, 0, { skipAnimatedProbe: true });
       resolvedVisualPath = fetched.inputPath;
+      if (fetched.contentType) resolvedVisualMime = fetched.contentType;
       if (fetched.isAnimated) animated = true;
     } else {
       throw userError('No visual media provided for sound sticker');
@@ -978,7 +1015,9 @@ export async function createSoundSticker({
       await assertSafeLocalMediaHeader(resolvedAudioPath);
     }
 
-    const visualProbe = await probeStickerMedia(resolvedVisualPath, resolvedVisualMime);
+    const visualProbe = await probeStickerMedia(resolvedVisualPath, resolvedVisualMime, {
+      skipHeaderCheck: true,
+    });
     if (!animated) {
       animated = visualProbe.isAnimated;
     }
@@ -1030,7 +1069,7 @@ export async function createSoundSticker({
     }
 
     // Separate visual + audio: fail fast on silent audio, then encode WebP & Opus in parallel
-    const audioProbe = await probeAudioStream(resolvedAudioPath);
+    const audioProbe = await probeAudioStream(resolvedAudioPath, { skipHeaderCheck: true });
     if (!audioProbe.hasAudio) {
       const err = userError('Media has no audio track');
       err.code = 'NO_AUDIO';

@@ -8,12 +8,14 @@ import {
   assertSafeLocalMediaHeader,
   assertSafePublicUrl,
   isPrivateOrReservedIp,
+  isTikTokGeoBlockRedirect,
+  probeCodecs,
   redactUrlCredentials,
   resolveTikTokUrl,
   TEMP_ROOT,
 } from "./downloader.js";
 import { parsePdfInfo, PDF_RENDER_DPI } from "./pdf.js";
-import { assertValidWhatsAppMediaTarget, fetchImageFromUrl } from "./sticker.js";
+import { assertValidWhatsAppMediaTarget, createSticker, fetchImageFromUrl } from "./sticker.js";
 
 async function runTests() {
   // 1. F1: t.co removal + shortener redirect SSRF & loop prevention
@@ -239,6 +241,98 @@ async function runTests() {
       assert.equal(isPrivateOrReservedIp(ip, false), false, `Expected allowed public IP: ${ip}`);
     }
     console.log("✅ Security Test 7 passed: S3 IPv6 special-use & IPv4 reserved IP blocking");
+  }
+
+  // 8. TikTok geo-block redirect detection & preservation of original URL
+  {
+    const geoUrls = [
+      "https://www.tiktok.com/in/about",
+      "https://www.tiktok.com/about",
+      "https://www.tiktok.com/en/about/",
+      "https://www.tiktok.com/login",
+      "https://www.tiktok.com/",
+    ];
+    for (const u of geoUrls) {
+      assert.equal(isTikTokGeoBlockRedirect(u), true, `Expected geo-block redirect: ${u}`);
+    }
+
+    const nonGeoUrls = [
+      "https://vt.tiktok.com/ZSsHvkXf7/",
+      "https://www.tiktok.com/@user/video/123456",
+      "https://www.tiktok.com/@user/photo/123456",
+      "https://www.youtube.com/about",
+    ];
+    for (const u of nonGeoUrls) {
+      assert.equal(isTikTokGeoBlockRedirect(u), false, `Did not expect geo-block redirect: ${u}`);
+    }
+
+    const server = http.createServer((req, res) => {
+      res.writeHead(302, { Location: "https://www.tiktok.com/in/about" });
+      res.end();
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const localUrl = `http://127.0.0.1:${port}/ZSsHvkXf7/`;
+
+    try {
+      const resolved = await resolveTikTokUrl(localUrl, { allowLoopbackForTests: true });
+      assert.equal(resolved.canonicalUrl, localUrl);
+      assert.equal(resolved.isPhotoMode, false);
+      assert.equal(resolved.photoId, null);
+      assert.equal(resolved.geoBlocked, true);
+    } finally {
+      server.close();
+    }
+    console.log("✅ Security Test 8 passed: TikTok /in/about geo-block detected & original URL preserved");
+  }
+
+  // 9. S1: Trailing-dot host bypasses & embedded-credential URLs blocked
+  {
+    const badUrls = [
+      ["https://grabify.link./a.pdf", { allowAnyPublicDomain: true }, /IP grabber/i],
+      ["https://site.xxx./doc.pdf", { allowAnyPublicDomain: true }, /NSFW or age-restricted/i],
+      ["https://localhost./doc.pdf", { allowAnyPublicDomain: true }, /Blocked private/i],
+      ["https://user:pass@www.youtube.com/watch?v=1", {}, /embedded credentials/i],
+    ];
+    for (const [badUrl, opts, pattern] of badUrls) {
+      await assert.rejects(
+        () => assertSafePublicUrl(badUrl, opts),
+        (err) => err?.isUserSafe === true && pattern.test(err.message),
+        `Expected block for ${badUrl}`,
+      );
+    }
+    console.log("✅ Security Test 9 passed: trailing-dot hosts & embedded-credential URLs blocked");
+  }
+
+  // 10. S3/S4: probeCodecs rejects #EXTM3U & createSticker fails closed on corrupt input
+  {
+    const tmpDir = path.join(TEMP_ROOT, `sec_codec_${crypto.randomUUID()}`);
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const beforeDirs = new Set(fs.readdirSync(TEMP_ROOT));
+    try {
+      const playlistPath = path.join(tmpDir, "bad.mp4");
+      await fs.promises.writeFile(playlistPath, "#EXTM3U\nhttp://169.254.169.254/latest\n");
+      await assert.rejects(
+        () => probeCodecs(playlistPath),
+        (err) => err?.isUserSafe === true && /Unsupported or unsafe media/i.test(err.message),
+      );
+
+      await assert.rejects(
+        () =>
+          createSticker({
+            buffer: Buffer.from("not-a-valid-image-payload"),
+            mime: "image/png",
+          }),
+        (err) => err?.isUserSafe === true && /Unsupported or unreadable media file/i.test(err.message),
+      );
+
+      const afterDirs = new Set(fs.readdirSync(TEMP_ROOT));
+      const leaked = [...afterDirs].filter((d) => !beforeDirs.has(d) && d.startsWith("sticker_"));
+      assert.deepEqual(leaked, []);
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+    console.log("✅ Security Test 10 passed: probeCodecs & createSticker fail closed cleanly");
   }
 }
 

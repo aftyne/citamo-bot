@@ -22,6 +22,7 @@ import {
   downloadClipForSoundSticker,
   isPinterestUrl,
   probeMediaInfo,
+  redactUrlCredentials,
   userError,
 } from "./downloader.js";
 import {
@@ -122,16 +123,19 @@ function checkJobRateLimit(senderJid) {
     entry.warned = true;
     return { limited: true, shouldWarn };
   }
-  if (!jobCooldowns.has(senderJid) && jobCooldowns.size >= MAX_COOLDOWN_ENTRIES) {
-    const oldest = jobCooldowns.keys().next().value;
-    jobCooldowns.delete(oldest);
+  if (entry?.timer) clearTimeout(entry.timer);
+  if (!entry && jobCooldowns.size >= MAX_COOLDOWN_ENTRIES) {
+    const oldestKey = jobCooldowns.keys().next().value;
+    const oldestEntry = jobCooldowns.get(oldestKey);
+    if (oldestEntry?.timer) clearTimeout(oldestEntry.timer);
+    jobCooldowns.delete(oldestKey);
   }
   const timer = setTimeout(() => {
     const cur = jobCooldowns.get(senderJid);
     if (cur && cur.at === now) jobCooldowns.delete(senderJid);
   }, JOB_COOLDOWN_MS);
   timer.unref?.();
-  jobCooldowns.set(senderJid, { at: now, warned: false });
+  jobCooldowns.set(senderJid, { at: now, warned: false, timer });
   return { limited: false, shouldWarn: false };
 }
 
@@ -185,6 +189,10 @@ function formatDuration(seconds) {
   const mins = Math.floor(seconds / 60);
   const secs = Math.floor(seconds % 60);
   return ` (${mins}:${String(secs).padStart(2, "0")})`;
+}
+
+function safeLogUrl(rawUrl) {
+  return redactUrlCredentials(String(rawUrl || "")).replace(/[\r\n]+/g, " ");
 }
 
 function formatUserError(err, prefix, fallback) {
@@ -599,10 +607,21 @@ async function startSock() {
       // Check for .chelp or .menu command (with 10s per-chat cooldown)
       if (choice === ".chelp" || choice === ".menu") {
         const now = Date.now();
-        const lastHelpAt = helpCooldowns.get(remoteJid) || 0;
-        if (now - lastHelpAt < HELP_COOLDOWN_MS) continue;
-        helpCooldowns.set(remoteJid, now);
-        setTimeout(() => helpCooldowns.delete(remoteJid), HELP_COOLDOWN_MS).unref?.();
+        const existingHelp = helpCooldowns.get(remoteJid);
+        if (existingHelp && now - existingHelp.at < HELP_COOLDOWN_MS) continue;
+        if (existingHelp?.timer) clearTimeout(existingHelp.timer);
+        if (!existingHelp && helpCooldowns.size >= MAX_COOLDOWN_ENTRIES) {
+          const oldestKey = helpCooldowns.keys().next().value;
+          const oldestHelp = helpCooldowns.get(oldestKey);
+          if (oldestHelp?.timer) clearTimeout(oldestHelp.timer);
+          helpCooldowns.delete(oldestKey);
+        }
+        const helpTimer = setTimeout(() => {
+          const cur = helpCooldowns.get(remoteJid);
+          if (cur && cur.at === now) helpCooldowns.delete(remoteJid);
+        }, HELP_COOLDOWN_MS);
+        helpTimer.unref?.();
+        helpCooldowns.set(remoteJid, { at: now, timer: helpTimer });
 
         console.log(`[.chelp] Sending help to ${remoteJid}`);
         sendSafe(remoteJid, { text: HELP_TEXT }, { quoted: msg }).catch((e) =>
@@ -723,7 +742,7 @@ async function handleCdlMenu(msg, menuKey, url) {
       promptMsgId: sentMsg?.key?.id,
     });
   } catch (err) {
-    console.error(`Command .cdl menu failed for ${url}:`, err.message);
+    console.error(`Command .cdl menu failed for ${safeLogUrl(url)}:`, err.message);
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
@@ -821,7 +840,7 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "", preResol
 
     await react("✅");
   } catch (err) {
-    console.error(`Command .cdl (${format}) failed for ${url}:`, err.message);
+    console.error(`Command .cdl (${format}) failed for ${safeLogUrl(url)}:`, err.message);
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
@@ -1478,7 +1497,7 @@ async function handleStatusCommand(msg, url) {
 
     await react("✅");
   } catch (err) {
-    console.error(`Command .cs failed for ${url}:`, err.message);
+    console.error(`Command .cs failed for ${safeLogUrl(url)}:`, err.message);
     await react("❌").catch(() => {});
     await sendSafe(
       jid,

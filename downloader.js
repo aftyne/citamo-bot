@@ -123,8 +123,10 @@ export const ALLOWED_MEDIA_DOMAINS = [
   "tiktokcdn.com",
   "tiktokcdn-us.com",
   "tiktokcdn-eu.com",
+  "tiktokcdn-in.com",
   "tiktokv.com",
   "tikwm.com",
+  "ttwstatic.com",
   "musical.ly",
   "ibytedtos.com",
   "byteoversea.com",
@@ -240,13 +242,13 @@ function classifyMatchFilterError(text = "") {
     return userError("Livestreams are not supported.", { isContentBlock: true });
   }
   if (/does not pass filter\s*\(?[^)]*duration/i.test(s)) {
-    return userError("Video is too long for sound sticker creation.", { isContentBlock: true });
+    return userError("Media is too long to process.", { isContentBlock: true });
   }
   return userError(NSFW_BLOCK_MSG, { isContentBlock: true });
 }
 
 function getYtDlpSecurityArgs(includeMatchFilter = true, extraMatchFilter = "") {
-  const args = ["--age-limit", "17"];
+  const args = ["--age-limit", "17", "--socket-timeout", "20"];
   if (includeMatchFilter) {
     const filter = extraMatchFilter
       ? `!is_live & age_limit <? 18 & ${extraMatchFilter}`
@@ -399,19 +401,38 @@ export function run(cmd, args, timeoutMs = TIMEOUT_MS) {
  */
 export async function probeCodecs(filePath) {
   await assertSafeLocalMediaHeader(filePath);
-  const out = await run("ffprobe", [
-    ...FFMPEG_SAFE_INPUT_PROTOCOLS,
-    "-v",
-    "error",
-    "-show_entries",
-    "stream=codec_type,codec_name,r_frame_rate:format=duration",
-    "-of",
-    "json",
-    filePath,
-  ]);
+  const out = await run(
+    "ffprobe",
+    [
+      ...FFMPEG_SAFE_INPUT_PROTOCOLS,
+      "-v",
+      "error",
+      "-show_entries",
+      "stream=codec_type,codec_name,r_frame_rate,width,height:format=format_name,duration",
+      "-of",
+      "json",
+      filePath,
+    ],
+    20_000,
+  );
   const parsed = JSON.parse(out);
+  const formatTokens = String(parsed.format?.format_name || "")
+    .toLowerCase()
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (formatTokens.some((t) => UNSAFE_FFMPEG_FORMATS.has(t))) {
+    throw userError("Unsupported or unsafe media file format.");
+  }
+
   const streams = parsed.streams || [];
   const videoStream = streams.find((s) => s.codec_type === "video");
+  const width = Number(videoStream?.width || 0);
+  const height = Number(videoStream?.height || 0);
+  if (width > 8192 || height > 8192 || width * height > 33_554_432) {
+    throw userError("Media dimensions exceed the 8192px / 32 MP safety cap.");
+  }
+
   const audioStream = streams.find((s) => s.codec_type === "audio");
   const duration = Number(parsed.format?.duration ?? 0);
   return {
@@ -552,9 +573,15 @@ export async function assertSafePublicUrl(
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw userError("URL must start with http:// or https://");
   }
+  if (parsed.username || parsed.password) {
+    throw userError("URLs with embedded credentials are not allowed.");
+  }
 
   const allowLoopback = allowLoopbackForTests || process.env.ALLOW_LOOPBACK_TESTS === "1";
-  const rawHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const rawHost = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!rawHost) {
+    throw userError("Invalid URL");
+  }
   const host = rawHost.replace(/^www\./, "");
 
   if (!allowLoopback && (host === "localhost" || host.endsWith(".localhost"))) {
@@ -646,10 +673,46 @@ const SHORTENER_HOSTS = new Set([
   "youtu.be",
 ]);
 
+function isTikTokUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.replace(/^www\./, "").replace(/\.+$/, "").toLowerCase();
+    return (
+      host === "tiktok.com" ||
+      host.endsWith(".tiktok.com") ||
+      host === "musical.ly" ||
+      host.endsWith(".musical.ly")
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isTikTokGeoBlockRedirect(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.replace(/^www\./, "").replace(/\.+$/, "").toLowerCase();
+    if (host !== "tiktok.com" && !host.endsWith(".tiktok.com")) {
+      return false;
+    }
+    const p = u.pathname.toLowerCase().replace(/\/+$/, "") || "/";
+    return (
+      p === "/" ||
+      p === "/about" ||
+      /^\/[a-z]{2}(?:-[a-z]{2})?\/about$/.test(p) ||
+      p === "/login" ||
+      p === "/explore" ||
+      p === "/notfound"
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Safely resolve TikTok and other shortlinks (vt.tiktok.com, vm.tiktok.com, pin.it, fb.watch, etc.) with
  * manual redirect hops validated by assertSafePublicUrl, and detect /photo/<id> mode.
- * @returns {Promise<{ canonicalUrl: string, isPhotoMode: boolean, photoId: string | null }>}
+ * @returns {Promise<{ canonicalUrl: string, isPhotoMode: boolean, photoId: string | null, geoBlocked: boolean }>}
  */
 export async function resolveTikTokUrl(url, { allowLoopbackForTests = false } = {}) {
   let currentParsed = await assertSafePublicUrl(url, { allowLoopbackForTests });
@@ -662,10 +725,10 @@ export async function resolveTikTokUrl(url, { allowLoopbackForTests = false } = 
 
   const initialPhotoId = matchTikTokPhotoId(url);
   if (initialPhotoId) {
-    return { canonicalUrl: url, isPhotoMode: true, photoId: initialPhotoId };
+    return { canonicalUrl: url, isPhotoMode: true, photoId: initialPhotoId, geoBlocked: false };
   }
   if (!isShortener) {
-    return { canonicalUrl: url, isPhotoMode: false, photoId: null };
+    return { canonicalUrl: url, isPhotoMode: false, photoId: null, geoBlocked: false };
   }
 
   let currentUrl = url;
@@ -676,7 +739,7 @@ export async function resolveTikTokUrl(url, { allowLoopbackForTests = false } = 
       }
       const hopPhotoId = matchTikTokPhotoId(currentUrl);
       if (hopPhotoId) {
-        return { canonicalUrl: currentUrl, isPhotoMode: true, photoId: hopPhotoId };
+        return { canonicalUrl: currentUrl, isPhotoMode: true, photoId: hopPhotoId, geoBlocked: false };
       }
 
       const res = await fetch(currentUrl, {
@@ -695,7 +758,11 @@ export async function resolveTikTokUrl(url, { allowLoopbackForTests = false } = 
         if (!location || hop === CAROUSEL_MAX_REDIRECTS) {
           throw userError("Too many or invalid redirects");
         }
-        currentUrl = new URL(location, currentParsed).toString();
+        const nextUrl = new URL(location, currentParsed).toString();
+        if (isTikTokGeoBlockRedirect(nextUrl)) {
+          return { canonicalUrl: url, isPhotoMode: false, photoId: null, geoBlocked: true };
+        }
+        currentUrl = nextUrl;
         continue;
       }
 
@@ -708,12 +775,164 @@ export async function resolveTikTokUrl(url, { allowLoopbackForTests = false } = 
     }
   }
 
+  if (isTikTokGeoBlockRedirect(currentUrl)) {
+    return { canonicalUrl: url, isPhotoMode: false, photoId: null, geoBlocked: true };
+  }
+
   const finalPhotoId = matchTikTokPhotoId(currentUrl);
   return {
     canonicalUrl: currentUrl,
     isPhotoMode: Boolean(finalPhotoId),
     photoId: finalPhotoId,
+    geoBlocked: false,
   };
+}
+
+function normalizeTikWmUrl(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed, "https://www.tikwm.com");
+    return /^https?:$/i.test(u.protocol) ? u.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchTikWmMedia(url, { preferHd = true } = {}) {
+  const apiUrl = `https://www.tikwm.com/api/?url=${encodeURIComponent(url)}${preferHd ? "&hd=1" : ""}`;
+  await assertSafePublicUrl(apiUrl);
+  const res = await fetch(apiUrl, {
+    redirect: "manual",
+    referrerPolicy: "no-referrer",
+    signal: AbortSignal.timeout(12_000),
+    headers: {
+      "User-Agent": BROWSER_USER_AGENT,
+      Accept: "application/json",
+    },
+  });
+  if (!res.ok) {
+    res.body?.cancel?.().catch(() => {});
+    return null;
+  }
+
+  const bodyText = await readBoundedHtml(res, MAX_HTML_BYTES);
+  let json;
+  try {
+    json = JSON.parse(bodyText);
+  } catch {
+    return null;
+  }
+  if (!json || (json.code !== undefined && json.code !== 0) || !json.data) {
+    return null;
+  }
+  const data = json.data;
+
+  const rawTitle = String(data.title || "").trim();
+  assertSafeContentMetadata(rawTitle, 0);
+  const duration =
+    typeof data.duration === "number" && Number.isFinite(data.duration) ? data.duration : null;
+
+  if (Array.isArray(data.images) && data.images.length > 0) {
+    const slideUrls = data.images.map(normalizeTikWmUrl).filter(Boolean);
+    const audioUrls = [...new Set([data.music, data.music_info?.play, data.play].map(normalizeTikWmUrl).filter(Boolean))];
+    const audioUrl = audioUrls[0] || null;
+    if (slideUrls.length > 0) {
+      return {
+        kind: "carousel",
+        slideUrls,
+        audioUrls,
+        audioUrl,
+        title: rawTitle || "TikTok Photo Carousel",
+        duration,
+      };
+    }
+  }
+
+  const videoCandidates = preferHd
+    ? [data.hdplay, data.play, data.wmplay]
+    : [data.play, data.hdplay, data.wmplay];
+  const videoUrls = [...new Set(videoCandidates.map(normalizeTikWmUrl).filter(Boolean))];
+  const audioUrls = [...new Set([data.music, data.music_info?.play].map(normalizeTikWmUrl).filter(Boolean))];
+  const videoUrl = videoUrls[0] || null;
+  const audioUrl = audioUrls[0] || null;
+
+  if (videoUrl || audioUrl) {
+    return {
+      kind: "video",
+      videoUrls,
+      audioUrls,
+      videoUrl,
+      audioUrl,
+      title: rawTitle || "TikTok Video",
+      duration,
+    };
+  }
+  return null;
+}
+
+async function downloadTikTokViaTikWm(
+  url,
+  jobDir,
+  {
+    preferHd = true,
+    audioOnly = false,
+    maxVideoBytes = 150 * 1024 * 1024,
+    timeoutMs = 90_000,
+  } = {},
+) {
+  const meta = await fetchTikWmMedia(url, { preferHd });
+  if (!meta) return null;
+
+  const isCriticalError = (err) =>
+    err?.isContentBlock || /NSFW or age-restricted/i.test(err?.message);
+
+  if (audioOnly) {
+    const audioCandidates = meta.audioUrls || (meta.audioUrl ? [meta.audioUrl] : []);
+    for (const candidateUrl of audioCandidates) {
+      try {
+        const audioDest = path.join(jobDir, "tikwm_audio.bin");
+        await downloadSafeBinary(candidateUrl, audioDest, MAX_AUDIO_BYTES, Math.min(timeoutMs, 60_000));
+        return { kind: "audio", filePath: audioDest, title: meta.title };
+      } catch (err) {
+        if (isCriticalError(err)) throw err;
+      }
+    }
+    const videoCandidates = meta.videoUrls || (meta.videoUrl ? [meta.videoUrl] : []);
+    for (const candidateUrl of videoCandidates) {
+      try {
+        const videoDest = path.join(jobDir, "tikwm_video.mp4");
+        await downloadSafeBinary(candidateUrl, videoDest, maxVideoBytes, timeoutMs);
+        return { kind: "audio", filePath: videoDest, title: meta.title };
+      } catch (err) {
+        if (isCriticalError(err)) throw err;
+      }
+    }
+    return null;
+  }
+
+  if (meta.kind === "carousel") {
+    return resolveCarouselPost(url, jobDir, null, {
+      slideUrls: meta.slideUrls,
+      audioUrl: meta.audioUrl,
+      title: meta.title,
+      canonicalUrl: url,
+    });
+  }
+
+  const videoCandidates = meta.videoUrls || (meta.videoUrl ? [meta.videoUrl] : []);
+  for (const candidateUrl of videoCandidates) {
+    try {
+      const videoDest = path.join(jobDir, "tikwm_video.mp4");
+      await downloadSafeBinary(candidateUrl, videoDest, maxVideoBytes, timeoutMs);
+      return { kind: "video", filePath: videoDest, title: meta.title };
+    } catch (err) {
+      if (isCriticalError(err)) throw err;
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -723,121 +942,100 @@ export async function resolveTikTokUrl(url, { allowLoopbackForTests = false } = 
  * @returns {Promise<{ slideUrls: string[], audioUrl: string | null, title: string, canonicalUrl: string } | null>}
  */
 export async function extractTikTokPhotoCarousel(url) {
-  const { canonicalUrl } = await resolveTikTokUrl(url);
+  const { canonicalUrl, geoBlocked } = await resolveTikTokUrl(url);
 
   // Tier 1: Direct HTML Hydration Scrape (__UNIVERSAL_DATA_FOR_REHYDRATION__)
-  try {
-    let currentUrl = canonicalUrl;
-    let parsed;
-    let res;
-    for (let hop = 0; hop <= CAROUSEL_MAX_REDIRECTS; hop++) {
-      parsed = await assertSafePublicUrl(currentUrl);
-      res = await fetch(currentUrl, {
-        redirect: "manual",
-        referrerPolicy: "no-referrer",
-        signal: AbortSignal.timeout(CAROUSEL_FETCH_TIMEOUT_MS),
-        headers: {
-          "User-Agent": BROWSER_USER_AGENT,
-          "Accept-Language": "en-US,en;q=0.9",
-        },
-      });
-      if ([301, 302, 303, 307, 308].includes(res.status)) {
-        const location = res.headers.get("location");
-        res.body?.cancel?.().catch(() => {});
-        if (!location || hop === CAROUSEL_MAX_REDIRECTS) break;
-        currentUrl = new URL(location, parsed).toString();
-        continue;
-      }
-      break;
-    }
-
-    if (res?.ok) {
-      const html = await readBoundedHtml(res, 2 * 1024 * 1024);
-      const match = html.match(
-        /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/i,
-      );
-      if (match?.[1]) {
-        const data = JSON.parse(match[1]);
-        const detail =
-          data?.__DEFAULT_SCOPE__?.["webapp.video-detail"]?.itemInfo?.itemStruct ||
-          data?.__DEFAULT_SCOPE__?.["webapp.reflow.video.detail"]?.itemInfo?.itemStruct;
-        if (detail) {
-          if (detail.isContentClassified) {
-            assertSafeContentMetadata("", 18);
+  if (!geoBlocked) {
+    try {
+      let currentUrl = canonicalUrl;
+      let parsed;
+      let res;
+      for (let hop = 0; hop <= CAROUSEL_MAX_REDIRECTS; hop++) {
+        parsed = await assertSafePublicUrl(currentUrl);
+        res = await fetch(currentUrl, {
+          redirect: "manual",
+          referrerPolicy: "no-referrer",
+          signal: AbortSignal.timeout(CAROUSEL_FETCH_TIMEOUT_MS),
+          headers: {
+            "User-Agent": BROWSER_USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+        });
+        if ([301, 302, 303, 307, 308].includes(res.status)) {
+          const location = res.headers.get("location");
+          res.body?.cancel?.().catch(() => {});
+          if (!location || hop === CAROUSEL_MAX_REDIRECTS) break;
+          const nextUrl = new URL(location, parsed).toString();
+          if (isTikTokGeoBlockRedirect(nextUrl)) {
+            res = null;
+            break;
           }
-          const rawTitle = String(
-            detail.desc || detail.imagePost?.title || "TikTok Photo Carousel",
-          ).trim();
-          assertSafeContentMetadata(rawTitle, 0);
+          currentUrl = nextUrl;
+          continue;
+        }
+        break;
+      }
 
-          const images = detail.imagePost?.images;
-          if (Array.isArray(images) && images.length > 0) {
-            const slideUrls = images
-              .map((img) => img?.imageURL?.urlList?.find((u) => /^https?:\/\//i.test(u)))
-              .filter(Boolean);
-            const audioUrl =
-              detail.music?.playUrl && /^https?:\/\//i.test(detail.music.playUrl)
-                ? detail.music.playUrl
-                : null;
-            if (slideUrls.length > 0) {
-              return {
-                slideUrls,
-                audioUrl,
-                title: rawTitle || "TikTok Photo Carousel",
-                canonicalUrl,
-              };
+      if (res?.ok) {
+        const html = await readBoundedHtml(res, 2 * 1024 * 1024);
+        const match = html.match(
+          /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/i,
+        );
+        if (match?.[1]) {
+          const data = JSON.parse(match[1]);
+          const detail =
+            data?.__DEFAULT_SCOPE__?.["webapp.video-detail"]?.itemInfo?.itemStruct ||
+            data?.__DEFAULT_SCOPE__?.["webapp.reflow.video.detail"]?.itemInfo?.itemStruct;
+          if (detail) {
+            if (detail.isContentClassified) {
+              assertSafeContentMetadata("", 18);
+            }
+            const rawTitle = String(
+              detail.desc || detail.imagePost?.title || "TikTok Photo Carousel",
+            ).trim();
+            assertSafeContentMetadata(rawTitle, 0);
+
+            const images = detail.imagePost?.images;
+            if (Array.isArray(images) && images.length > 0) {
+              const slideUrls = images
+                .map((img) => img?.imageURL?.urlList?.find((u) => /^https?:\/\//i.test(u)))
+                .filter(Boolean);
+              const audioUrl =
+                detail.music?.playUrl && /^https?:\/\//i.test(detail.music.playUrl)
+                  ? detail.music.playUrl
+                  : null;
+              if (slideUrls.length > 0) {
+                return {
+                  slideUrls,
+                  audioUrl,
+                  title: rawTitle || "TikTok Photo Carousel",
+                  canonicalUrl,
+                };
+              }
             }
           }
         }
       }
-    }
-    if (!res?.ok) {
-      res?.body?.cancel?.().catch(() => {});
-    }
-  } catch (err) {
-    if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
-      throw err;
+      if (res && !res.ok) {
+        res.body?.cancel?.().catch(() => {});
+      }
+    } catch (err) {
+      if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
+        throw err;
+      }
     }
   }
 
   // Tier 2: Automatic JSON API Fallback (tikwm.com)
   try {
-    const apiUrl = `https://www.tikwm.com/api/?url=${encodeURIComponent(canonicalUrl)}`;
-    await assertSafePublicUrl(apiUrl);
-    const res = await fetch(apiUrl, {
-      redirect: "manual",
-      referrerPolicy: "no-referrer",
-      signal: AbortSignal.timeout(12_000),
-      headers: {
-        "User-Agent": BROWSER_USER_AGENT,
-        Accept: "application/json",
-      },
-    });
-    if (res.ok) {
-      const bodyText = await readBoundedHtml(res, MAX_HTML_BYTES);
-      const json = JSON.parse(bodyText);
-      const images = json?.data?.images;
-      if (Array.isArray(images) && images.length > 0) {
-        const rawTitle = String(json.data.title || "TikTok Photo Carousel").trim();
-        assertSafeContentMetadata(rawTitle, 0);
-        const slideUrls = images.filter(
-          (u) => typeof u === "string" && /^https?:\/\//i.test(u),
-        );
-        const audioUrl =
-          [json.data.music, json.data.music_info?.play, json.data.play].find(
-            (u) => typeof u === "string" && /^https?:\/\//i.test(u),
-          ) || null;
-        if (slideUrls.length > 0) {
-          return {
-            slideUrls,
-            audioUrl,
-            title: rawTitle || "TikTok Photo Carousel",
-            canonicalUrl,
-          };
-        }
-      }
-    } else {
-      res.body?.cancel?.().catch(() => {});
+    const meta = await fetchTikWmMedia(canonicalUrl, { preferHd: false });
+    if (meta?.kind === "carousel" && meta.slideUrls.length > 0) {
+      return {
+        slideUrls: meta.slideUrls,
+        audioUrl: meta.audioUrl,
+        title: meta.title,
+        canonicalUrl,
+      };
     }
   } catch (err) {
     if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
@@ -854,7 +1052,7 @@ const PINTEREST_HOST_REGEX =
 export function isPinterestUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
-    return PINTEREST_HOST_REGEX.test(u.hostname.toLowerCase());
+    return PINTEREST_HOST_REGEX.test(u.hostname.replace(/\.+$/, "").toLowerCase());
   } catch {
     return false;
   }
@@ -948,9 +1146,6 @@ export async function resolvePinterestMedia(url) {
 
   try {
     for (let hop = 0; hop <= CAROUSEL_MAX_REDIRECTS; hop++) {
-      if (hop > 0) {
-        currentParsed = await assertSafePublicUrl(currentUrl);
-      }
       const res = await fetch(currentUrl, {
         redirect: "manual",
         referrerPolicy: "no-referrer",
@@ -964,8 +1159,12 @@ export async function resolvePinterestMedia(url) {
       if ([301, 302, 303, 307, 308].includes(res.status)) {
         const location = res.headers.get("location");
         res.body?.cancel?.().catch(() => {});
-        if (!location || hop === CAROUSEL_MAX_REDIRECTS) break;
-        currentUrl = new URL(location, currentParsed).toString();
+        if (!location || hop === CAROUSEL_MAX_REDIRECTS) {
+          throw userError("Too many or invalid redirects");
+        }
+        const nextUrl = new URL(location, currentParsed).toString();
+        currentParsed = await assertSafePublicUrl(nextUrl);
+        currentUrl = nextUrl;
         continue;
       }
 
@@ -973,7 +1172,7 @@ export async function resolvePinterestMedia(url) {
       break;
     }
   } catch (err) {
-    if (err?.isContentBlock || /Blocked|Unsupported|Raw IP/i.test(err?.message)) {
+    if (err?.isUserSafe || err?.isContentBlock || /Blocked|Unsupported|Raw IP/i.test(err?.message)) {
       throw err;
     }
   }
@@ -982,12 +1181,12 @@ export async function resolvePinterestMedia(url) {
   try {
     const parsedCanon = new URL(currentUrl);
     const pinMatch = parsedCanon.pathname.match(/\/pin\/(?:[^/]*--)?(\d+)/i);
-    if (pinMatch && PINTEREST_HOST_REGEX.test(parsedCanon.hostname.toLowerCase())) {
+    if (pinMatch && PINTEREST_HOST_REGEX.test(parsedCanon.hostname.replace(/\.+$/, "").toLowerCase())) {
       canonicalUrl = `https://www.pinterest.com/pin/${pinMatch[1]}/`;
       await assertSafePublicUrl(canonicalUrl);
     }
   } catch (err) {
-    if (err?.isContentBlock || /Blocked|Unsupported|Raw IP/i.test(err?.message)) {
+    if (err?.isUserSafe || err?.isContentBlock || /Blocked|Unsupported|Raw IP/i.test(err?.message)) {
       throw err;
     }
   }
@@ -1239,6 +1438,8 @@ export async function resolvePinterestMedia(url) {
  */
 export async function probeMediaInfo(url) {
   const resolved = await resolveTikTokUrl(url);
+  const skipDirectYtDlp = resolved.geoBlocked && !process.env.YTDLP_PROXY && isTikTokUrl(url);
+  let tikWmAttempted = false;
 
   if (resolved.isPhotoMode) {
     try {
@@ -1265,6 +1466,36 @@ export async function probeMediaInfo(url) {
       isCarousel: true,
       hasAudio: true,
     };
+  }
+
+  if (skipDirectYtDlp) {
+    tikWmAttempted = true;
+    try {
+      const meta = await fetchTikWmMedia(resolved.canonicalUrl, { preferHd: false });
+      if (meta?.kind === "carousel" && meta.slideUrls.length > 0) {
+        const baseTitle = (meta.title || "TikTok Photo Carousel").slice(0, 80);
+        return {
+          title: `${baseTitle} (${meta.slideUrls.length} slides)`,
+          duration: null,
+          safeTitle: sanitizeFileName(baseTitle),
+          isCarousel: true,
+          hasAudio: Boolean(meta.audioUrl),
+          slideUrls: meta.slideUrls,
+        };
+      }
+      if (meta) {
+        const baseTitle = (meta.title || "TikTok Video").slice(0, 100);
+        return {
+          title: baseTitle,
+          duration: meta.duration,
+          safeTitle: sanitizeFileName(baseTitle),
+        };
+      }
+    } catch (err) {
+      if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
+        throw err;
+      }
+    }
   }
 
   if (isPinterestUrl(url) || isPinterestUrl(resolved.canonicalUrl)) {
@@ -1315,6 +1546,9 @@ export async function probeMediaInfo(url) {
       PROBE_INFO_TIMEOUT_MS,
     );
     const info = JSON.parse(out);
+    if (info?.is_live) {
+      throw userError("Livestreams are not supported.", { isContentBlock: true });
+    }
     const rawTitle = (info?.title || info?.fulltitle || "Media Link").trim();
     assertSafeContentMetadata(rawTitle, info?.age_limit);
 
@@ -1387,16 +1621,33 @@ export async function probeMediaInfo(url) {
     if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
       throw err;
     }
-    if (/tiktok\.com/i.test(resolved.canonicalUrl)) {
-      const meta = await extractTikTokPhotoCarousel(resolved.canonicalUrl);
-      if (meta?.slideUrls?.length) {
-        const baseTitle = (meta.title || "TikTok Photo Carousel").slice(0, 80);
-        return {
-          title: `${baseTitle} (${meta.slideUrls.length} slides)`,
-          duration: null,
-          safeTitle: sanitizeFileName(baseTitle),
-          isCarousel: true,
-        };
+    if (!tikWmAttempted && (isTikTokUrl(url) || isTikTokUrl(resolved.canonicalUrl))) {
+      tikWmAttempted = true;
+      try {
+        const meta = await fetchTikWmMedia(resolved.canonicalUrl, { preferHd: false });
+        if (meta?.kind === "carousel" && meta.slideUrls.length > 0) {
+          const baseTitle = (meta.title || "TikTok Photo Carousel").slice(0, 80);
+          return {
+            title: `${baseTitle} (${meta.slideUrls.length} slides)`,
+            duration: null,
+            safeTitle: sanitizeFileName(baseTitle),
+            isCarousel: true,
+            hasAudio: Boolean(meta.audioUrl),
+            slideUrls: meta.slideUrls,
+          };
+        }
+        if (meta) {
+          const baseTitle = (meta.title || "TikTok Video").slice(0, 100);
+          return {
+            title: baseTitle,
+            duration: meta.duration,
+            safeTitle: sanitizeFileName(baseTitle),
+          };
+        }
+      } catch (fallbackErr) {
+        if (fallbackErr?.isContentBlock || /NSFW or age-restricted/i.test(fallbackErr?.message)) {
+          throw fallbackErr;
+        }
       }
     }
     try {
@@ -1424,7 +1675,7 @@ export async function probeMediaInfo(url) {
   }
 }
 
-async function downloadRawToJobDir(url, jobDir) {
+async function downloadRawToJobDir(url, jobDir, { maxDurationSec = 1800 } = {}) {
   const rawPath = path.join(jobDir, "video.mp4");
   const out = await run("yt-dlp", [
     "--no-playlist",
@@ -1432,7 +1683,7 @@ async function downloadRawToJobDir(url, jobDir) {
     "--max-filesize",
     "500M",
     "--no-progress",
-    ...getYtDlpSecurityArgs(true),
+    ...getYtDlpSecurityArgs(true, maxDurationSec ? `duration <? ${maxDurationSec}` : ""),
     "-f",
     FORMAT,
     "--merge-output-format",
@@ -1560,6 +1811,7 @@ export async function ensureMp3Audio(filePath, jobDir) {
 async function extractTikTokAudioViaVideoRewrite(canonicalUrl, jobDir) {
   if (!/\/photo\/\d+/i.test(canonicalUrl)) return null;
   const videoUrl = canonicalUrl.replace(/\/photo\/(\d+)/i, "/video/$1");
+  await assertSafePublicUrl(videoUrl);
   const outputTemplate = path.join(jobDir, "tt_audio.%(ext)s");
   const out = await run("yt-dlp", [
     "--no-playlist",
@@ -1601,6 +1853,8 @@ async function extractTikTokAudioViaVideoRewrite(canonicalUrl, jobDir) {
  */
 export async function downloadAudioMp3(url, preferredTitle = "") {
   const resolved = await resolveTikTokUrl(url);
+  const skipDirectYtDlp = resolved.geoBlocked && !process.env.YTDLP_PROXY && isTikTokUrl(url);
+  let tikWmAttempted = false;
   assertSafeContentMetadata(preferredTitle);
 
   return withJobDir("audio", async (jobDir, cleanup) => {
@@ -1638,6 +1892,30 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
       };
     }
 
+    if (skipDirectYtDlp) {
+      tikWmAttempted = true;
+      const tikwmRes = await downloadTikTokViaTikWm(resolved.canonicalUrl, jobDir, {
+        preferHd: false,
+        audioOnly: true,
+      }).catch((fbErr) => {
+        if (fbErr?.isContentBlock || fbErr?.isAuthRequired || /NSFW or age-restricted/i.test(fbErr?.message)) {
+          throw fbErr;
+        }
+        return null;
+      });
+      if (tikwmRes?.filePath) {
+        const filePath = await ensureMp3Audio(tikwmRes.filePath, jobDir);
+        const sizeInMB = fs.statSync(filePath).size / (1024 * 1024);
+        const safeTitle = sanitizeFileName(preferredTitle || tikwmRes.title || "audio");
+        return {
+          filePath,
+          sizeInMB,
+          fileName: `${safeTitle}.mp3`,
+          cleanup,
+        };
+      }
+    }
+
     const outputTemplate = path.join(jobDir, "audio.%(ext)s");
     let out;
     try {
@@ -1647,7 +1925,7 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
         "--max-filesize",
         "500M",
         "--no-progress",
-        ...getYtDlpSecurityArgs(true),
+        ...getYtDlpSecurityArgs(true, "duration <? 3600"),
         "-f",
         "bestaudio/best",
         "-x",
@@ -1665,6 +1943,27 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
     } catch (err) {
       if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
         throw err;
+      }
+      if (!tikWmAttempted && (isTikTokUrl(url) || isTikTokUrl(resolved.canonicalUrl))) {
+        tikWmAttempted = true;
+        const tikwmRes = await downloadTikTokViaTikWm(resolved.canonicalUrl, jobDir, {
+          preferHd: false,
+          audioOnly: true,
+        }).catch((fbErr) => {
+          if (fbErr?.isContentBlock || /NSFW or age-restricted/i.test(fbErr?.message)) throw fbErr;
+          return null;
+        });
+        if (tikwmRes?.filePath) {
+          const filePath = await ensureMp3Audio(tikwmRes.filePath, jobDir);
+          const sizeInMB = fs.statSync(filePath).size / (1024 * 1024);
+          const safeTitle = sanitizeFileName(preferredTitle || tikwmRes.title || "audio");
+          return {
+            filePath,
+            sizeInMB,
+            fileName: `${safeTitle}.mp3`,
+            cleanup,
+          };
+        }
       }
       if (
         isPinterestUrl(url) ||
@@ -1711,7 +2010,12 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
  * Safely download a remote binary asset (image slide or audio track) with
  * manual redirect validation via assertSafePublicUrl and streaming size cap.
  */
-async function downloadSafeBinary(url, destPath, maxBytes) {
+async function downloadSafeBinary(
+  url,
+  destPath,
+  maxBytes,
+  timeoutMs = CAROUSEL_FETCH_TIMEOUT_MS,
+) {
   let currentUrl = url;
   let parsed;
   let res;
@@ -1721,7 +2025,7 @@ async function downloadSafeBinary(url, destPath, maxBytes) {
     res = await fetch(currentUrl, {
       redirect: "manual",
       referrerPolicy: "no-referrer",
-      signal: AbortSignal.timeout(CAROUSEL_FETCH_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -1907,6 +2211,7 @@ async function resolveCarouselPost(url, jobDir, existingAudioPath = null, preRes
   const totalAvailSlides = meta.slideUrls.length;
   const targetUrls = meta.slideUrls.slice(0, MAX_CAROUSEL_SLIDES);
   const slides = new Array(targetUrls.length);
+  const slideCodecs = new Array(targetUrls.length);
   let cursor = 0;
 
   const worker = async () => {
@@ -1919,6 +2224,7 @@ async function resolveCarouselPost(url, jobDir, existingAudioPath = null, preRes
       if (!video) {
         throw new Error(`Downloaded carousel slide ${idx + 1} is not a valid image`);
       }
+      slideCodecs[idx] = video;
       slides[idx] = slidePath;
     }
   };
@@ -1955,8 +2261,7 @@ async function resolveCarouselPost(url, jobDir, existingAudioPath = null, preRes
 
   if (slides.length === 1) {
     const firstUrl = targetUrls[0] || "";
-    const firstCodecs = await probeCodecs(slides[0]);
-    if (/\.gif(\?|$)/i.test(firstUrl) || firstCodecs.video === "gif") {
+    if (/\.gif(\?|$)/i.test(firstUrl) || slideCodecs[0] === "gif") {
       const gifMp4 = path.join(jobDir, "gif_loop.mp4");
       await run("ffmpeg", [
         "-y",
@@ -2051,25 +2356,30 @@ export async function buildCarouselStatusVideo(slides, audioPath, jobDir) {
     throw new Error("No slides provided for Status slideshow");
   }
 
-  const normPaths = [];
-  for (let i = 0; i < slides.length; i++) {
-    const normName = `norm_${String(i + 1).padStart(3, "0")}.jpg`;
-    const normPath = path.join(jobDir, normName);
-    await run("ffmpeg", [
-      "-y",
-      ...FFMPEG_SAFE_INPUT_PROTOCOLS,
-      "-i",
-      slides[i],
-      "-frames:v",
-      "1",
-      "-vf",
-      "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p",
-      "-q:v",
-      "2",
-      normPath,
-    ]);
-    normPaths.push({ normName, normPath });
-  }
+  const normPaths = new Array(slides.length);
+  let slideCursor = 0;
+  const normWorker = async () => {
+    while (slideCursor < slides.length) {
+      const i = slideCursor++;
+      const normName = `norm_${String(i + 1).padStart(3, "0")}.jpg`;
+      const normPath = path.join(jobDir, normName);
+      await run("ffmpeg", [
+        "-y",
+        ...FFMPEG_SAFE_INPUT_PROTOCOLS,
+        "-i",
+        slides[i],
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p",
+        "-q:v",
+        "2",
+        normPath,
+      ]);
+      normPaths[i] = { normName, normPath };
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(2, slides.length) }, () => normWorker()));
 
   const concatLines = ["ffconcat version 1.0"];
   for (const item of normPaths) {
@@ -2141,6 +2451,8 @@ export async function buildCarouselStatusVideo(slides, audioPath, jobDir) {
  */
 export async function downloadVideo(url, preResolvedMeta = null) {
   const resolved = await resolveTikTokUrl(url);
+  const skipDirectYtDlp = resolved.geoBlocked && !process.env.YTDLP_PROXY && isTikTokUrl(url);
+  let tikWmAttempted = false;
 
   return withJobDir("", async (jobDir, cleanup) => {
     if (preResolvedMeta?.slideUrls?.length) {
@@ -2156,8 +2468,30 @@ export async function downloadVideo(url, preResolvedMeta = null) {
     }
 
     if (!resolved.isPhotoMode) {
+      if (skipDirectYtDlp) {
+        tikWmAttempted = true;
+        const tikwmRes = await downloadTikTokViaTikWm(resolved.canonicalUrl, jobDir, {
+          preferHd: true,
+        }).catch((fbErr) => {
+          if (fbErr?.isContentBlock || fbErr?.isAuthRequired || /NSFW or age-restricted/i.test(fbErr?.message)) {
+            throw fbErr;
+          }
+          return null;
+        });
+        if (tikwmRes?.kind === "carousel" || tikwmRes?.isGif) {
+          return { ...tikwmRes, cleanup };
+        }
+        if (tikwmRes?.filePath) {
+          const filePath = await ensureWhatsAppCodecs(tikwmRes.filePath, jobDir);
+          const sizeInMB = fs.statSync(filePath).size / (1024 * 1024);
+          return { filePath, sizeInMB, cleanup };
+        }
+      }
+
       try {
-        const rawPath = await downloadRawToJobDir(resolved.canonicalUrl, jobDir);
+        const rawPath = await downloadRawToJobDir(resolved.canonicalUrl, jobDir, {
+          maxDurationSec: 1800,
+        });
         const filePath = await ensureWhatsAppCodecs(rawPath, jobDir);
         const sizeInMB = fs.statSync(filePath).size / (1024 * 1024);
         return { filePath, sizeInMB, cleanup };
@@ -2165,14 +2499,33 @@ export async function downloadVideo(url, preResolvedMeta = null) {
         if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
           throw err;
         }
-        const rawCandidate = path.join(jobDir, "video.mp4");
-        const carousel = await resolveCarouselPost(
-          resolved.canonicalUrl,
-          jobDir,
-          fs.existsSync(rawCandidate) ? rawCandidate : null,
-        );
-        if (carousel) {
-          return { ...carousel, cleanup };
+        if (!tikWmAttempted && (isTikTokUrl(url) || isTikTokUrl(resolved.canonicalUrl))) {
+          tikWmAttempted = true;
+          const tikwmRes = await downloadTikTokViaTikWm(resolved.canonicalUrl, jobDir, {
+            preferHd: true,
+          }).catch((fbErr) => {
+            if (fbErr?.isContentBlock || /NSFW or age-restricted/i.test(fbErr?.message)) throw fbErr;
+            return null;
+          });
+          if (tikwmRes?.kind === "carousel" || tikwmRes?.isGif) {
+            return { ...tikwmRes, cleanup };
+          }
+          if (tikwmRes?.filePath) {
+            const filePath = await ensureWhatsAppCodecs(tikwmRes.filePath, jobDir);
+            const sizeInMB = fs.statSync(filePath).size / (1024 * 1024);
+            return { filePath, sizeInMB, cleanup };
+          }
+        }
+        if (!(tikWmAttempted && isTikTokUrl(url))) {
+          const rawCandidate = path.join(jobDir, "video.mp4");
+          const carousel = await resolveCarouselPost(
+            resolved.canonicalUrl,
+            jobDir,
+            fs.existsSync(rawCandidate) ? rawCandidate : null,
+          );
+          if (carousel) {
+            return { ...carousel, cleanup };
+          }
         }
         throw err;
       }
@@ -2214,7 +2567,7 @@ export async function optimizeAndSplitForStatus(rawFilePath, jobDir) {
     "-level:v",
     "4.2",
     "-preset",
-    "medium",
+    "fast",
     "-crf",
     "21",
     "-maxrate",
@@ -2249,31 +2602,72 @@ export async function optimizeAndSplitForStatus(rawFilePath, jobDir) {
  */
 export async function downloadAndOptimizeForStatus(url) {
   const resolved = await resolveTikTokUrl(url);
+  const skipDirectYtDlp = resolved.geoBlocked && !process.env.YTDLP_PROXY && isTikTokUrl(url);
+  let tikWmAttempted = false;
 
   return withJobDir("", async (jobDir, cleanup) => {
+    const handleTikWmStatus = async () => {
+      tikWmAttempted = true;
+      const tikwmRes = await downloadTikTokViaTikWm(resolved.canonicalUrl, jobDir, {
+        preferHd: true,
+      });
+      if (!tikwmRes) return null;
+      if (tikwmRes.kind === "carousel") {
+        const slideList = tikwmRes.slides || (tikwmRes.filePath ? [tikwmRes.filePath] : []);
+        const parts = await buildCarouselStatusVideo(slideList, tikwmRes.audioPath || null, jobDir);
+        return { parts, cleanup };
+      }
+      if (tikwmRes.filePath) {
+        const parts = await optimizeAndSplitForStatus(tikwmRes.filePath, jobDir);
+        return { parts, cleanup };
+      }
+      return null;
+    };
+
     if (!resolved.isPhotoMode) {
+      if (skipDirectYtDlp) {
+        const tikwmStatus = await handleTikWmStatus().catch((fbErr) => {
+          if (fbErr?.isContentBlock || fbErr?.isAuthRequired || /NSFW or age-restricted/i.test(fbErr?.message)) {
+            throw fbErr;
+          }
+          return null;
+        });
+        if (tikwmStatus) return tikwmStatus;
+      }
+
       try {
-        const rawFilePath = await downloadRawToJobDir(resolved.canonicalUrl, jobDir);
+        const rawFilePath = await downloadRawToJobDir(resolved.canonicalUrl, jobDir, {
+          maxDurationSec: 600,
+        });
         const parts = await optimizeAndSplitForStatus(rawFilePath, jobDir);
         return { parts, cleanup };
       } catch (err) {
         if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
           throw err;
         }
-        const rawCandidate = path.join(jobDir, "video.mp4");
-        const carousel = await resolveCarouselPost(
-          resolved.canonicalUrl,
-          jobDir,
-          fs.existsSync(rawCandidate) ? rawCandidate : null,
-        );
-        if (carousel) {
-          const slideList = carousel.slides || (carousel.filePath ? [carousel.filePath] : []);
-          const parts = await buildCarouselStatusVideo(
-            slideList,
-            carousel.audioPath || null,
+        if (!tikWmAttempted && (isTikTokUrl(url) || isTikTokUrl(resolved.canonicalUrl))) {
+          const tikwmStatus = await handleTikWmStatus().catch((fbErr) => {
+            if (fbErr?.isContentBlock || /NSFW or age-restricted/i.test(fbErr?.message)) throw fbErr;
+            return null;
+          });
+          if (tikwmStatus) return tikwmStatus;
+        }
+        if (!(tikWmAttempted && isTikTokUrl(url))) {
+          const rawCandidate = path.join(jobDir, "video.mp4");
+          const carousel = await resolveCarouselPost(
+            resolved.canonicalUrl,
             jobDir,
+            fs.existsSync(rawCandidate) ? rawCandidate : null,
           );
-          return { parts, cleanup };
+          if (carousel) {
+            const slideList = carousel.slides || (carousel.filePath ? [carousel.filePath] : []);
+            const parts = await buildCarouselStatusVideo(
+              slideList,
+              carousel.audioPath || null,
+              jobDir,
+            );
+            return { parts, cleanup };
+          }
         }
         throw err;
       }
@@ -2298,8 +2692,28 @@ export async function downloadClipForSoundSticker(
   { maxDurationSec = 10, audioOnly = false } = {},
 ) {
   const resolved = await resolveTikTokUrl(url);
+  const skipDirectYtDlp = resolved.geoBlocked && !process.env.YTDLP_PROXY && isTikTokUrl(url);
+  let tikWmAttempted = false;
 
   return withJobDir("ssclip", async (jobDir, cleanup) => {
+    const handleTikWmClip = async () => {
+      tikWmAttempted = true;
+      const tikwmRes = await downloadTikTokViaTikWm(resolved.canonicalUrl, jobDir, {
+        preferHd: false,
+        audioOnly,
+        maxVideoBytes: 50 * 1024 * 1024,
+        timeoutMs: 60_000,
+      });
+      if (!tikwmRes) return null;
+      if (tikwmRes.kind === "carousel" || tikwmRes.isGif) {
+        return { ...tikwmRes, cleanup };
+      }
+      if (tikwmRes.filePath) {
+        return { filePath: tikwmRes.filePath, cleanup };
+      }
+      return null;
+    };
+
     if (resolved.isPhotoMode) {
       if (audioOnly) {
         let filePath = null;
@@ -2328,6 +2742,16 @@ export async function downloadClipForSoundSticker(
         throw userError("Could not extract slides from photo carousel post");
       }
       return { ...carousel, cleanup };
+    }
+
+    if (skipDirectYtDlp) {
+      const tikwmClip = await handleTikWmClip().catch((fbErr) => {
+        if (fbErr?.isContentBlock || fbErr?.isAuthRequired || /NSFW or age-restricted/i.test(fbErr?.message)) {
+          throw fbErr;
+        }
+        return null;
+      });
+      if (tikwmClip) return tikwmClip;
     }
 
     const fmt = audioOnly
@@ -2395,7 +2819,14 @@ export async function downloadClipForSoundSticker(
         ) {
           throw retryErr;
         }
-        if (!audioOnly) {
+        if (!tikWmAttempted && (isTikTokUrl(url) || isTikTokUrl(resolved.canonicalUrl))) {
+          const tikwmClip = await handleTikWmClip().catch((fbErr) => {
+            if (fbErr?.isContentBlock || /NSFW or age-restricted/i.test(fbErr?.message)) throw fbErr;
+            return null;
+          });
+          if (tikwmClip) return tikwmClip;
+        }
+        if (!audioOnly && !(tikWmAttempted && isTikTokUrl(url))) {
           const rawCandidate = path.join(jobDir, "clip.mp4");
           const carousel = await resolveCarouselPost(
             resolved.canonicalUrl,

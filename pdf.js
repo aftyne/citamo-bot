@@ -265,7 +265,7 @@ export async function convertPdfToPngs({
 
     const estMaxPx = effectiveMaxEdgePts ? (effectiveMaxEdgePts / 72) * PDF_RENDER_DPI : 0;
     const scaleArgs =
-      estMaxPx > MAX_RENDER_EDGE_PX
+      effectiveMaxEdgePts <= 0 || estMaxPx > MAX_RENDER_EDGE_PX
         ? ["-scale-to", String(MAX_RENDER_EDGE_PX)]
         : ["-r", String(PDF_RENDER_DPI)];
 
