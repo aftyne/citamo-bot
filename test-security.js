@@ -5,13 +5,15 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import {
+  assertSafeLocalMediaHeader,
   assertSafePublicUrl,
+  isPrivateOrReservedIp,
   redactUrlCredentials,
   resolveTikTokUrl,
   TEMP_ROOT,
 } from "./downloader.js";
 import { parsePdfInfo, PDF_RENDER_DPI } from "./pdf.js";
-import { fetchImageFromUrl } from "./sticker.js";
+import { assertValidWhatsAppMediaTarget, fetchImageFromUrl } from "./sticker.js";
 
 async function runTests() {
   // 1. F1: t.co removal + shortener redirect SSRF & loop prevention
@@ -127,6 +129,116 @@ async function runTests() {
     const safeUrl = "Downloading https://www.youtube.com/watch?v=jNQXAC9IVRw";
     assert.equal(redactUrlCredentials(safeUrl), safeUrl);
     console.log("✅ Security Test 4 passed: F7 proxy credentials redacted from logs");
+  }
+
+  // 5. S1: assertValidWhatsAppMediaTarget blocks Baileys downloadMediaMessage SSRF & bad directPaths
+  {
+    const badTargets = [
+      { message: { imageMessage: { url: "http://169.254.169.254/latest/meta-data" } } },
+      { message: { audioMessage: { url: "https://grabify.link/pwn" } } },
+      { message: { videoMessage: { url: "https://user:pass@mmg.whatsapp.net/v/1" } } },
+      { message: { stickerMessage: { url: "https://mmg.whatsapp.net:8443/v/1" } } },
+      { message: { documentMessage: { directPath: "@evil.com/leak" } } },
+      { message: { imageMessage: { directPath: "//evil.com/leak" } } },
+      { message: { audioMessage: { directPath: "/v/../secret" } } },
+      { message: { imageMessage: {} } },
+    ];
+    for (const target of badTargets) {
+      assert.throws(
+        () => assertValidWhatsAppMediaTarget(target),
+        (err) => err?.isUserSafe === true && /untrusted WhatsApp media/i.test(err.message),
+      );
+    }
+
+    assert.ok(
+      assertValidWhatsAppMediaTarget({
+        message: {
+          imageMessage: {
+            url: "https://mmg.whatsapp.net/v/t62.7118-24/abc",
+            directPath: "/v/t62.7118-24/abc",
+          },
+        },
+      }),
+    );
+    assert.ok(
+      assertValidWhatsAppMediaTarget({
+        message: {
+          audioMessage: {
+            url: "https://media-sin6-2.cdn.whatsapp.net/v/t62.7114-24/xyz",
+          },
+        },
+      }),
+    );
+    console.log("✅ Security Test 5 passed: S1 WhatsApp media target SSRF & directPath guard");
+  }
+
+  // 6. S2: assertSafeLocalMediaHeader rejects playlist/concat/SDP payloads before FFmpeg/FFprobe
+  {
+    const headerDir = path.join(TEMP_ROOT, `sec_hdr_${crypto.randomUUID()}`);
+    fs.mkdirSync(headerDir, { recursive: true });
+    try {
+      const badPayloads = [
+        ["hls.mp3", "#EXTM3U\nhttp://169.254.169.254/\n"],
+        ["concat.mp4", "ffconcat version 1.0\nfile '/etc/passwd'\n"],
+        ["pls.ogg", "[playlist]\nFile1=http://evil.example/a\n"],
+        ["mpd.mp4", '<?xml version="1.0"?><MPD/>'],
+        ["sdp.mp3", "v=0\no=- 0 0 IN IP4 127.0.0.1\n"],
+      ];
+      for (const [name, content] of badPayloads) {
+        const p = path.join(headerDir, name);
+        await fs.promises.writeFile(p, content);
+        await assert.rejects(
+          () => assertSafeLocalMediaHeader(p),
+          (err) => err?.isUserSafe === true && /Unsupported or unsafe media/i.test(err.message),
+        );
+      }
+
+      const goodPayloads = [
+        ["ok.png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])],
+        ["ok.ogg", Buffer.from("OggS\x00\x02\x00\x00")],
+        ["ok.webp", Buffer.from("RIFF\x00\x00\x00\x00WEBP")],
+        ["ok.mp4", Buffer.from("\x00\x00\x00\x18ftypmp42", "latin1")],
+      ];
+      for (const [name, buf] of goodPayloads) {
+        const p = path.join(headerDir, name);
+        await fs.promises.writeFile(p, buf);
+        await assertSafeLocalMediaHeader(p);
+      }
+    } finally {
+      await fs.promises.rm(headerDir, { recursive: true, force: true });
+    }
+    console.log("✅ Security Test 6 passed: S2 FFmpeg playlist/concat/SDP header guard");
+  }
+
+  // 7. S3: isPrivateOrReservedIp catches IPv6 special-use prefixes & IPv4 reserved blocks
+  {
+    const blockedIps = [
+      "64:ff9b::169.254.169.254",
+      "64:ff9b:1::1",
+      "::ffff:0:127.0.0.1",
+      "2002:7f00:1::",
+      "2002:a9fe:a9fe::",
+      "ff02::1",
+      "100::1",
+      "2001:db8::1",
+      "0:0:0:0:0:ffff:7f00:1",
+      "::127.0.0.1",
+      "192.0.0.1",
+      "198.18.0.1",
+    ];
+    for (const ip of blockedIps) {
+      assert.equal(isPrivateOrReservedIp(ip, false), true, `Expected blocked IP: ${ip}`);
+    }
+
+    const publicIps = [
+      "93.184.216.34",
+      "1.1.1.1",
+      "2606:2800:220:1:248:1893:25c8:1946",
+    ];
+    for (const ip of publicIps) {
+      assert.equal(isPrivateOrReservedIp(ip, false), false, `Expected allowed public IP: ${ip}`);
+    }
+    console.log("✅ Security Test 7 passed: S3 IPv6 special-use & IPv4 reserved IP blocking");
   }
 }
 

@@ -7,6 +7,10 @@ import makeWASocket, {
   downloadMediaMessage,
   fetchLatestWaWebVersion,
   fetchLatestBaileysVersion,
+  proto,
+  prepareWAMessageMedia,
+  generateWAMessage,
+  generateMessageIDV2,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import pino from "pino";
@@ -15,34 +19,47 @@ import {
   downloadVideo,
   downloadAndOptimizeForStatus,
   downloadAudioMp3,
+  downloadClipForSoundSticker,
+  isPinterestUrl,
   probeMediaInfo,
   userError,
 } from "./downloader.js";
 import {
+  assertValidWhatsAppMediaTarget,
   createSticker,
+  createSoundSticker,
   convertStickerToMedia,
+  installSoundStickerProtoPatch,
+  SOUND_STICKER_AUDIO,
   MAX_STICKER_CONVERT_BYTES,
+  MAX_SOUND_STICKER_AUDIO_BYTES,
 } from "./sticker.js";
 import { convertPdfToPngs, parsePdfArgs, MAX_PDF_BYTES } from "./pdf.js";
+
+installSoundStickerProtoPatch(proto);
 
 const INLINE_LIMIT_MB = 50;
 const MAX_STICKER_BYTES = 15 * 1024 * 1024;
 const MAX_CONCURRENT_JOBS = 2;
 const MAX_QUEUED_JOBS = 10;
 const MAX_PENDING_MENUS = 100;
+const MAX_PENDING_SOUND_STICKERS = 100;
 const JOB_COOLDOWN_MS = 5_000;
 const MAX_COOLDOWN_ENTRIES = 500;
 const RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
 const MENU_TTL_MS = 120_000; // 2-minute TTL for .cdl interactive selection menus
+const SOUND_STICKER_TTL_MS = 120_000; // 2-minute TTL for .cscs 2-step pairing prompts
 const HELP_COOLDOWN_MS = 10_000; // 10-second per-chat cooldown for .chelp / .menu
 const MAX_SENT_IDS = 200;
-const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl"]);
+const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl"]);
 const C_USAGE = "Usage: Send .c <url> to download an HD video.";
 const CS_USAGE =
   "Usage: Send .cs <url> to download a Status HD video (auto-splits >60s).";
 const STICKER_USAGE =
   'Usage: Reply to an image/GIF with .csc, send an image with caption .csc, or send .csc <image-url> (add "crop" for square crop).';
+const SOUND_STICKER_USAGE =
+  'Usage: Send/reply to a video with .cscs, send .cscs <video-url>, reply to an audio with a captioned image (.cscs), or reply to an image/sticker/audio with .cscs for a 2-step prompt (add "crop" for square crop).';
 const STICKER_TO_MEDIA_USAGE =
   "Usage: Reply to a sticker with .cimg (to PNG), .cvid (to MP4 video), or .cgif (to looping GIF).";
 const CDL_USAGE =
@@ -60,6 +77,8 @@ const HELP_TEXT = `🤖 *CITAMO BOT — COMMANDS*
 🖼️ *Stickers* _(reply, caption, or URL)_
 • \`.csc [url]\` — Full-frame sticker
 • \`.csc crop [url]\` — Square-cropped sticker
+• \`.cscs [url]\` — Sticker with sound _(video, URL, or image + audio)_
+• \`.cscs crop [url]\` — Square-cropped sticker with sound
 • \`.cimg\` — Sticker to PNG image _(reply)_
 • \`.cvid / .cgif\` — Animated sticker to MP4/GIF _(reply)_
 
@@ -137,6 +156,30 @@ function setPendingCdlMenu(menuKey, data) {
   pendingCdlMenus.set(menuKey, { ...data, timer });
 }
 
+// Pending .cscs 2-step pairing prompts keyed by `${remoteJid}_${senderJid}`
+const pendingSoundStickers = new Map();
+
+function clearPendingSoundSticker(menuKey) {
+  const existing = pendingSoundStickers.get(menuKey);
+  if (existing?.timer) clearTimeout(existing.timer);
+  pendingSoundStickers.delete(menuKey);
+}
+
+function setPendingSoundSticker(menuKey, data) {
+  clearPendingSoundSticker(menuKey);
+  if (pendingSoundStickers.size >= MAX_PENDING_SOUND_STICKERS) {
+    const oldestKey = pendingSoundStickers.keys().next().value;
+    clearPendingSoundSticker(oldestKey);
+  }
+
+  const timer = setTimeout(() => {
+    pendingSoundStickers.delete(menuKey);
+  }, SOUND_STICKER_TTL_MS);
+  timer.unref?.();
+
+  pendingSoundStickers.set(menuKey, { ...data, timer });
+}
+
 function formatDuration(seconds) {
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return "";
   const mins = Math.floor(seconds / 60);
@@ -169,18 +212,47 @@ async function withJobSlot(fn) {
   }
 }
 
+const MEDIA_DOWNLOAD_TIMEOUT_MS = 30_000;
+
 async function downloadMediaCapped(targetMsg, maxBytes, limitMsg) {
+  assertValidWhatsAppMediaTarget(targetMsg);
   const sock = await getReadySock();
-  const stream = await downloadMediaMessage(
-    targetMsg,
-    "stream",
-    {},
-    { logger, reuploadRequest: sock.updateMediaMessage },
-  );
-  const chunks = [];
-  let totalBytes = 0;
+
+  let stream = null;
+  let timedOut = false;
+  let timer;
+
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const timeoutErr = userError("Media download timed out.");
+      stream?.destroy(timeoutErr);
+      reject(timeoutErr);
+    }, MEDIA_DOWNLOAD_TIMEOUT_MS);
+    timer.unref?.();
+  });
+
   try {
+    stream = await Promise.race([
+      downloadMediaMessage(
+        targetMsg,
+        "stream",
+        {},
+        { logger, reuploadRequest: sock.updateMediaMessage },
+      ),
+      timeoutPromise,
+    ]);
+    if (timedOut) {
+      stream?.destroy();
+      throw userError("Media download timed out.");
+    }
+
+    const chunks = [];
+    let totalBytes = 0;
     for await (const chunk of stream) {
+      if (timedOut) {
+        throw userError("Media download timed out.");
+      }
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
       if (totalBytes > maxBytes) {
@@ -189,11 +261,16 @@ async function downloadMediaCapped(targetMsg, maxBytes, limitMsg) {
       }
       chunks.push(buf);
     }
+    return Buffer.concat(chunks);
   } catch (err) {
-    stream.destroy();
+    stream?.destroy();
+    if (timedOut) {
+      throw userError("Media download timed out.");
+    }
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  return Buffer.concat(chunks);
 }
 
 /**
@@ -225,6 +302,91 @@ async function sendSafe(jid, content, options) {
   const res = await sock.sendMessage(jid, content, options);
   rememberSentId(res?.key?.id);
   return res;
+}
+
+async function sendSoundStickerSafe(
+  jid,
+  { stickerBuffer, isAnimated, audioBuffer, audioSeconds },
+  options = {},
+) {
+  const sock = await getReadySock();
+  const userJid = sock.user?.id;
+  const messageId = generateMessageIDV2(userJid);
+
+  const [audioMedia, fullMsg] = await Promise.all([
+    prepareWAMessageMedia(
+      {
+        audio: audioBuffer,
+        mimetype: "audio/ogg; codecs=opus",
+        ptt: false,
+        seconds: audioSeconds,
+      },
+      {
+        logger,
+        upload: sock.waUploadToServer,
+      },
+    ),
+    generateWAMessage(
+      jid,
+      {
+        sticker: stickerBuffer,
+        isAnimated: Boolean(isAnimated),
+        width: 512,
+        height: 512,
+        stickerSentTs: Date.now(),
+      },
+      {
+        logger,
+        userJid,
+        upload: sock.waUploadToServer,
+        messageId,
+        quoted: options.quoted,
+      },
+    ),
+  ]);
+
+  if (!fullMsg?.message?.stickerMessage || !audioMedia?.audioMessage) {
+    throw new Error("Failed to prepare sound sticker media payload");
+  }
+
+  fullMsg.message.stickerMessage[SOUND_STICKER_AUDIO] = audioMedia.audioMessage;
+  rememberSentId(fullMsg.key?.id);
+  await sock.relayMessage(jid, fullMsg.message, { messageId: fullMsg.key.id });
+  return fullMsg;
+}
+
+/**
+ * Inspect an unwrapped message payload and return audio-compatible media info if present.
+ */
+function extractAudioMediaNode(unwrapped) {
+  if (!unwrapped) return null;
+  if (unwrapped.audioMessage) {
+    return {
+      kind: "audio",
+      mime: unwrapped.audioMessage.mimetype || "audio/ogg",
+      fileLength: Number(unwrapped.audioMessage.fileLength || 0),
+    };
+  }
+  if (unwrapped.videoMessage && !unwrapped.videoMessage.gifPlayback) {
+    return {
+      kind: "video",
+      mime: unwrapped.videoMessage.mimetype || "video/mp4",
+      fileLength: Number(unwrapped.videoMessage.fileLength || 0),
+    };
+  }
+  if (unwrapped.documentMessage) {
+    const doc = unwrapped.documentMessage;
+    const mime = (doc.mimetype || "").split(";")[0].trim().toLowerCase();
+    const fileName = doc.fileName || "";
+    if (mime.startsWith("audio/") || /\.(mp3|ogg|opus|m4a|wav|aac|flac)$/i.test(fileName)) {
+      return {
+        kind: "audio",
+        mime: mime || "audio/mpeg",
+        fileLength: Number(doc.fileLength || 0),
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -315,7 +477,7 @@ async function startSock() {
     if (connection === "open") {
       activeSock = sock;
       reconnectAttempt = 0;
-      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .csc, .cdl, .cpng, and .chelp");
+      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .csc, .cscs, .cdl, .cpng, and .chelp");
     }
     if (connection === "close") {
       sock.ev.removeAllListeners();
@@ -377,15 +539,48 @@ async function startSock() {
         content.documentMessage?.caption ||
         "";
 
-      const trimmed = text.trim();
-      if (!trimmed) continue;
-
       const remoteJid = msg.key.remoteJid;
       const senderJid = msg.key.participant || remoteJid;
       const menuKey = `${remoteJid}_${senderJid}`;
+      const trimmed = text.trim();
+      const choice = trimmed.toLowerCase();
+
+      // Check 2-step .cscs pairing replies BEFORE dropping uncaptioned media messages
+      if (pendingSoundStickers.has(menuKey)) {
+        if (choice === "cancel" || choice === "batal") {
+          clearPendingSoundSticker(menuKey);
+          sendSafe(remoteJid, { text: "❌ Sound sticker cancelled." }, { quoted: msg }).catch(() => {});
+          continue;
+        }
+        if (!trimmed.startsWith(".")) {
+          const entry = pendingSoundStickers.get(menuKey);
+          if (entry.awaiting === "audio") {
+            const incomingAudio = extractAudioMediaNode(content);
+            if (incomingAudio) {
+              clearPendingSoundSticker(menuKey);
+              handleSoundStickerPair(msg, entry, {
+                targetMsg: { key: msg.key, message: content },
+                mediaInfo: incomingAudio,
+              }).catch((e) => console.error(".cscs pair audio error:", e));
+              continue;
+            }
+          } else if (entry.awaiting === "visual") {
+            const incomingVisual = extractStickerMediaNode(content);
+            if (incomingVisual) {
+              clearPendingSoundSticker(menuKey);
+              handleSoundStickerPair(msg, entry, {
+                targetMsg: { key: msg.key, message: content },
+                mediaInfo: incomingVisual,
+              }).catch((e) => console.error(".cscs pair visual error:", e));
+              continue;
+            }
+          }
+        }
+      }
+
+      if (!trimmed) continue;
 
       // Check if user is replying to an active .cdl menu (`1`, `2`, `mp4`, `mp3`, `img`)
-      const choice = trimmed.toLowerCase();
       if (
         pendingCdlMenus.has(menuKey) &&
         (choice === "1" || choice === "2" || choice === "mp4" || choice === "mp3" || choice === "img")
@@ -453,6 +648,13 @@ async function startSock() {
         const url = args.find((t) => /^https?:\/\//i.test(t)) || null;
         handleStickerCommand(msg, content, { crop, url }).catch((e) =>
           console.error("Sticker handler error:", e),
+        );
+      } else if (cmd === ".cscs") {
+        const args = tokens.slice(1);
+        const crop = args.some((t) => t.toLowerCase() === "crop");
+        const url = args.find((t) => /^https?:\/\//i.test(t)) || null;
+        handleSoundStickerCommand(msg, content, menuKey, { crop, url }).catch((e) =>
+          console.error("Sound sticker handler error:", e),
         );
       } else if (cmd === ".cimg" || cmd === ".cvid" || cmd === ".cgif") {
         const targetFormat = cmd === ".cimg" ? "img" : cmd === ".cvid" ? "vid" : "gif";
@@ -711,6 +913,445 @@ async function handleStickerCommand(msg, content, { crop, url }) {
     await sendSafe(
       jid,
       { text: formatUserError(err, "Sticker failed", "Sticker creation failed. Please try again with another image or link.") },
+      { quoted: msg },
+    ).catch(() => {});
+  }
+}
+
+function isDirectImageOrPinterestUrl(rawUrl) {
+  if (isPinterestUrl(rawUrl)) return true;
+  try {
+    const parsed = new URL(rawUrl);
+    return /\.(jpe?g|png|webp|gif)$/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
+  const jid = msg.key.remoteJid;
+  const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
+
+  const directVisual = extractStickerMediaNode(content);
+  const directAudio = extractAudioMediaNode(content);
+  const directTargetMsg = { key: msg.key, message: content };
+
+  const contextInfo =
+    content.extendedTextMessage?.contextInfo ||
+    content.imageMessage?.contextInfo ||
+    content.videoMessage?.contextInfo ||
+    content.documentMessage?.contextInfo ||
+    content.stickerMessage?.contextInfo;
+
+  const unwrappedQuoted = contextInfo?.quotedMessage
+    ? extractMessageContent(contextInfo.quotedMessage)
+    : null;
+  const quotedTargetMsg = unwrappedQuoted
+    ? {
+        key: {
+          remoteJid: jid,
+          id: contextInfo.stanzaId,
+          participant: contextInfo.participant,
+        },
+        message: unwrappedQuoted,
+      }
+    : null;
+  const quotedVisual = extractStickerMediaNode(unwrappedQuoted);
+  const quotedAudio = extractAudioMediaNode(unwrappedQuoted);
+
+  async function promptForAudio(visualTargetMsg, visualInfo, prefixText = "") {
+    if (visualInfo.fileLength > MAX_STICKER_BYTES) {
+      throw userError("Media exceeds 15 MB limit for sticker creation");
+    }
+    setPendingSoundSticker(menuKey, {
+      awaiting: "audio",
+      visualTargetMsg,
+      visualInfo,
+      crop,
+      originalMsg: msg,
+    });
+    await sendSafe(
+      jid,
+      {
+        text: `${prefixText}🔊 Send a voice note, audio file, or video with sound to attach to this sticker.\n_(Type *cancel* to abort — expires in 2 minutes)_`,
+      },
+      { quoted: msg },
+    );
+  }
+
+  async function promptForVisual(audioTargetMsg, audioInfo) {
+    if (audioInfo.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
+      throw userError("Audio exceeds 15 MB limit for sound sticker creation");
+    }
+    setPendingSoundSticker(menuKey, {
+      awaiting: "visual",
+      audioTargetMsg,
+      audioInfo,
+      crop,
+      originalMsg: msg,
+    });
+    await sendSafe(
+      jid,
+      {
+        text: "🖼️ Send an image, GIF, video, or sticker to pair with this sound.\n_(Type *cancel* to abort — expires in 2 minutes)_",
+      },
+      { quoted: msg },
+    );
+  }
+
+  try {
+    // 1. Direct visual + Quoted audio (e.g. reply to voice note with captioned image `.cscs`)
+    if (directVisual && quotedAudio) {
+      if (directVisual.fileLength > MAX_STICKER_BYTES) {
+        throw userError("Media exceeds 15 MB limit for sticker creation");
+      }
+      if (quotedAudio.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
+        throw userError("Audio exceeds 15 MB limit for sound sticker creation");
+      }
+      await react("⏳");
+      await withJobSlot(async () => {
+        const [visualBuffer, audioBuffer] = await Promise.all([
+          downloadMediaCapped(directTargetMsg, MAX_STICKER_BYTES, "Media exceeds 15 MB limit for sticker creation"),
+          downloadMediaCapped(quotedTargetMsg, MAX_SOUND_STICKER_AUDIO_BYTES, "Audio exceeds 15 MB limit for sound sticker creation"),
+        ]);
+        const result = await createSoundSticker({
+          visualBuffer,
+          visualMime: directVisual.mime,
+          visualIsAnimated: directVisual.isAnimated,
+          audioBuffer,
+          audioMime: quotedAudio.mime,
+          crop,
+        });
+        console.log(
+          `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB sound sticker (${result.audioSeconds}s) to ${jid}`,
+        );
+        await sendSoundStickerSafe(jid, result, { quoted: msg });
+      });
+      await react("✅");
+      return;
+    }
+
+    // 2. Direct non-GIF video (extracts both animated sticker & sound)
+    if (directVisual && content.videoMessage && !content.videoMessage.gifPlayback) {
+      if (directVisual.fileLength > MAX_STICKER_BYTES) {
+        throw userError("Media exceeds 15 MB limit for sticker creation");
+      }
+      await react("⏳");
+      let noAudioFallback = false;
+      await withJobSlot(async () => {
+        const videoBuffer = await downloadMediaCapped(
+          directTargetMsg,
+          MAX_STICKER_BYTES,
+          "Media exceeds 15 MB limit for sticker creation",
+        );
+        try {
+          const result = await createSoundSticker({
+            visualBuffer: videoBuffer,
+            visualMime: directVisual.mime,
+            visualIsAnimated: true,
+            sameVideoSource: true,
+            crop,
+          });
+          console.log(
+            `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB video sound sticker (${result.audioSeconds}s) to ${jid}`,
+          );
+          await sendSoundStickerSafe(jid, result, { quoted: msg });
+        } catch (err) {
+          if (err?.code === "NO_AUDIO") {
+            noAudioFallback = true;
+            return;
+          }
+          throw err;
+        }
+      });
+      if (noAudioFallback) {
+        await react("🔊").catch(() => {});
+        await promptForAudio(directTargetMsg, directVisual, "🔇 This video has no audio track.\n\n");
+        return;
+      }
+      await react("✅");
+      return;
+    }
+
+    // 3. Quoted non-GIF video (no URL provided)
+    if (!directVisual && !url && quotedVisual && unwrappedQuoted?.videoMessage && !unwrappedQuoted.videoMessage.gifPlayback) {
+      if (quotedVisual.fileLength > MAX_STICKER_BYTES) {
+        throw userError("Media exceeds 15 MB limit for sticker creation");
+      }
+      await react("⏳");
+      let noAudioFallback = false;
+      await withJobSlot(async () => {
+        const videoBuffer = await downloadMediaCapped(
+          quotedTargetMsg,
+          MAX_STICKER_BYTES,
+          "Media exceeds 15 MB limit for sticker creation",
+        );
+        try {
+          const result = await createSoundSticker({
+            visualBuffer: videoBuffer,
+            visualMime: quotedVisual.mime,
+            visualIsAnimated: true,
+            sameVideoSource: true,
+            crop,
+          });
+          console.log(
+            `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB quoted video sound sticker (${result.audioSeconds}s) to ${jid}`,
+          );
+          await sendSoundStickerSafe(jid, result, { quoted: msg });
+        } catch (err) {
+          if (err?.code === "NO_AUDIO") {
+            noAudioFallback = true;
+            return;
+          }
+          throw err;
+        }
+      });
+      if (noAudioFallback) {
+        await react("🔊").catch(() => {});
+        await promptForAudio(quotedTargetMsg, quotedVisual, "🔇 This video has no audio track.\n\n");
+        return;
+      }
+      await react("✅");
+      return;
+    }
+
+    // 4. URL + Quoted audio (e.g. reply `.cscs <image/video-url>` to voice note/audio)
+    if (!directVisual && quotedAudio && url) {
+      if (quotedAudio.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
+        throw userError("Audio exceeds 15 MB limit for sound sticker creation");
+      }
+      await react("⏳");
+      let vidMedia;
+      try {
+        await withJobSlot(async () => {
+          const audioBuffer = await downloadMediaCapped(
+            quotedTargetMsg,
+            MAX_SOUND_STICKER_AUDIO_BYTES,
+            "Audio exceeds 15 MB limit for sound sticker creation",
+          );
+          let result;
+          if (isDirectImageOrPinterestUrl(url)) {
+            try {
+              result = await createSoundSticker({
+                visualUrl: url,
+                audioBuffer,
+                audioMime: quotedAudio.mime,
+                crop,
+              });
+            } catch (err) {
+              if (!(err?.isUserSafe && /supported image/i.test(err.message))) {
+                throw err;
+              }
+            }
+          }
+          if (!result) {
+            vidMedia = await downloadClipForSoundSticker(url, {
+              maxDurationSec: 10,
+              audioOnly: false,
+            });
+            const srcVisual = vidMedia.filePath || vidMedia.slides?.[0];
+            if (!srcVisual) {
+              throw userError("Could not extract visual media from link");
+            }
+            result = await createSoundSticker({
+              visualPath: srcVisual,
+              visualMime: vidMedia.filePath ? "video/mp4" : "image/jpeg",
+              audioBuffer,
+              audioMime: quotedAudio.mime,
+              crop,
+            });
+          }
+          console.log(
+            `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB URL+audio sound sticker (${result.audioSeconds}s) to ${jid}`,
+          );
+          await sendSoundStickerSafe(jid, result, { quoted: msg });
+        });
+      } finally {
+        if (vidMedia?.cleanup) await vidMedia.cleanup();
+      }
+      await react("✅");
+      return;
+    }
+
+    // 5. Quoted visual + URL audio (e.g. reply `.cscs <audio/video-url>` to an image/sticker)
+    if (!directVisual && quotedVisual && url) {
+      if (quotedVisual.fileLength > MAX_STICKER_BYTES) {
+        throw userError("Media exceeds 15 MB limit for sticker creation");
+      }
+      await react("⏳");
+      let audioMedia;
+      try {
+        await withJobSlot(async () => {
+          const [visualBuffer, downloadedAudio] = await Promise.all([
+            downloadMediaCapped(quotedTargetMsg, MAX_STICKER_BYTES, "Media exceeds 15 MB limit for sticker creation"),
+            downloadClipForSoundSticker(url, { maxDurationSec: 12, audioOnly: true }),
+          ]);
+          audioMedia = downloadedAudio;
+          const result = await createSoundSticker({
+            visualBuffer,
+            visualMime: quotedVisual.mime,
+            visualIsAnimated: quotedVisual.isAnimated,
+            audioPath: audioMedia.filePath,
+            audioMime: "",
+            crop,
+          });
+          console.log(
+            `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB visual+URL sound sticker (${result.audioSeconds}s) to ${jid}`,
+          );
+          await sendSoundStickerSafe(jid, result, { quoted: msg });
+        });
+      } finally {
+        if (audioMedia?.cleanup) await audioMedia.cleanup();
+      }
+      await react("✅");
+      return;
+    }
+
+    // 6. Standalone URL (`.cscs [crop] <video-url>`)
+    if (!directVisual && !quotedVisual && !quotedAudio && url) {
+      await react("⏳");
+      let vidMedia;
+      try {
+        await withJobSlot(async () => {
+          vidMedia = await downloadClipForSoundSticker(url, {
+            maxDurationSec: 10,
+            audioOnly: false,
+          });
+          let result;
+          if (vidMedia.kind === "carousel") {
+            if (!vidMedia.slides?.length || !vidMedia.audioPath) {
+              throw userError("This post has no audio track to make a sound sticker.");
+            }
+            result = await createSoundSticker({
+              visualPath: vidMedia.slides[0],
+              visualMime: "image/jpeg",
+              audioPath: vidMedia.audioPath,
+              audioMime: "audio/mpeg",
+              crop,
+            });
+          } else {
+            try {
+              result = await createSoundSticker({
+                visualPath: vidMedia.filePath,
+                visualMime: "video/mp4",
+                visualIsAnimated: true,
+                sameVideoSource: true,
+                crop,
+              });
+            } catch (err) {
+              if (err?.code === "NO_AUDIO") {
+                throw userError("This video has no audio track to make a sound sticker.");
+              }
+              throw err;
+            }
+          }
+          console.log(
+            `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB URL sound sticker (${result.audioSeconds}s) to ${jid}`,
+          );
+          await sendSoundStickerSafe(jid, result, { quoted: msg });
+        });
+      } finally {
+        if (vidMedia?.cleanup) await vidMedia.cleanup();
+      }
+      await react("✅");
+      return;
+    }
+
+    // 7. 2-step visual first (image, GIF, or sticker)
+    if (directVisual || quotedVisual) {
+      const visualTargetMsg = directVisual ? directTargetMsg : quotedTargetMsg;
+      const visualInfo = directVisual || quotedVisual;
+      await promptForAudio(visualTargetMsg, visualInfo);
+      return;
+    }
+
+    // 8. 2-step audio first (reply to voice note / audio file with `.cscs`)
+    if (directAudio || quotedAudio) {
+      const audioTargetMsg = directAudio ? directTargetMsg : quotedTargetMsg;
+      const audioInfo = directAudio || quotedAudio;
+      await promptForVisual(audioTargetMsg, audioInfo);
+      return;
+    }
+
+    // 9. Usage fallback
+    await sendSafe(jid, { text: SOUND_STICKER_USAGE }, { quoted: msg }).catch(() => {});
+  } catch (err) {
+    console.error("Command .cscs failed:", err.message);
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      {
+        text: formatUserError(
+          err,
+          "Sound sticker failed",
+          "Sound sticker creation failed. Please try again with another media or link.",
+        ),
+      },
+      { quoted: msg },
+    ).catch(() => {});
+  }
+}
+
+async function handleSoundStickerPair(msg, entry, { targetMsg, mediaInfo }) {
+  const jid = msg.key.remoteJid;
+  const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
+
+  const visualTargetMsg = entry.awaiting === "audio" ? entry.visualTargetMsg : targetMsg;
+  const visualInfo = entry.awaiting === "audio" ? entry.visualInfo : mediaInfo;
+  const audioTargetMsg = entry.awaiting === "audio" ? targetMsg : entry.audioTargetMsg;
+  const audioInfo = entry.awaiting === "audio" ? mediaInfo : entry.audioInfo;
+
+  await react("⏳");
+  try {
+    if (visualInfo.fileLength > MAX_STICKER_BYTES) {
+      throw userError("Media exceeds 15 MB limit for sticker creation");
+    }
+    if (audioInfo.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
+      throw userError("Audio exceeds 15 MB limit for sound sticker creation");
+    }
+
+    await withJobSlot(async () => {
+      const [visualBuffer, audioBuffer] = await Promise.all([
+        downloadMediaCapped(visualTargetMsg, MAX_STICKER_BYTES, "Media exceeds 15 MB limit for sticker creation"),
+        downloadMediaCapped(audioTargetMsg, MAX_SOUND_STICKER_AUDIO_BYTES, "Audio exceeds 15 MB limit for sound sticker creation"),
+      ]);
+
+      let result;
+      try {
+        result = await createSoundSticker({
+          visualBuffer,
+          visualMime: visualInfo.mime,
+          visualIsAnimated: visualInfo.isAnimated,
+          audioBuffer,
+          audioMime: audioInfo.mime,
+          crop: entry.crop,
+        });
+      } catch (err) {
+        if (err?.code === "NO_AUDIO") {
+          throw userError("The video you sent has no audio track.");
+        }
+        throw err;
+      }
+
+      console.log(
+        `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB paired sound sticker (${result.audioSeconds}s) to ${jid}`,
+      );
+      await sendSoundStickerSafe(jid, result, { quoted: msg });
+    });
+
+    await react("✅");
+  } catch (err) {
+    console.error("Command .cscs pair failed:", err.message);
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      {
+        text: formatUserError(
+          err,
+          "Sound sticker failed",
+          "Sound sticker creation failed. Please try again with another media or link.",
+        ),
+      },
       { quoted: msg },
     ).catch(() => {});
   }

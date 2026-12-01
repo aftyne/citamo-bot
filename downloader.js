@@ -221,16 +221,77 @@ export function getYtDlpCookieArgs() {
   return [];
 }
 
-function getYtDlpSecurityArgs(includeMatchFilter = true) {
+export const FFMPEG_SAFE_INPUT_PROTOCOLS = ["-protocol_whitelist", "file,pipe"];
+export const UNSAFE_FFMPEG_FORMATS = new Set([
+  "hls",
+  "applehttp",
+  "concat",
+  "sdp",
+  "dash",
+  "rtsp",
+  "rtp",
+  "tty",
+  "bin",
+]);
+
+function classifyMatchFilterError(text = "") {
+  const s = String(text || "");
+  if (/does not pass filter\s*\(?[^)]*!is_live/i.test(s)) {
+    return userError("Livestreams are not supported.", { isContentBlock: true });
+  }
+  if (/does not pass filter\s*\(?[^)]*duration/i.test(s)) {
+    return userError("Video is too long for sound sticker creation.", { isContentBlock: true });
+  }
+  return userError(NSFW_BLOCK_MSG, { isContentBlock: true });
+}
+
+function getYtDlpSecurityArgs(includeMatchFilter = true, extraMatchFilter = "") {
   const args = ["--age-limit", "17"];
   if (includeMatchFilter) {
-    args.push("--match-filter", "age_limit <? 18");
+    const filter = extraMatchFilter
+      ? `!is_live & age_limit <? 18 & ${extraMatchFilter}`
+      : "!is_live & age_limit <? 18";
+    args.push("--match-filter", filter);
   }
   if (process.env.YTDLP_PROXY) {
     args.push("--proxy", process.env.YTDLP_PROXY);
   }
   args.push(...getYtDlpCookieArgs());
   return args;
+}
+
+/**
+ * Reject playlist/text demuxer headers (HLS, ffconcat, PLS, XML/DASH/SMIL, SDP)
+ * before passing an untrusted local file to ffprobe/ffmpeg.
+ */
+export async function assertSafeLocalMediaHeader(filePath) {
+  const fd = await fs.promises.open(filePath, "r");
+  let prefix = "";
+  try {
+    const buf = Buffer.alloc(1024);
+    const { bytesRead } = await fd.read(buf, 0, 1024, 0);
+    prefix = buf
+      .subarray(0, bytesRead)
+      .toString("latin1")
+      .replace(/^\uFEFF|^\xEF\xBB\xBF/, "")
+      .trimStart()
+      .toLowerCase();
+  } finally {
+    await fd.close();
+  }
+
+  if (
+    prefix.startsWith("#extm3u") ||
+    prefix.startsWith("ffconcat") ||
+    prefix.startsWith("[playlist]") ||
+    prefix.startsWith("<?xml") ||
+    prefix.startsWith("<smil") ||
+    prefix.startsWith("<asx") ||
+    prefix.startsWith("<mpd") ||
+    /^v=0(?:\r?\n|$)/.test(prefix)
+  ) {
+    throw userError("Unsupported or unsafe media file format.");
+  }
 }
 
 export function userError(message, extra = {}) {
@@ -292,11 +353,14 @@ export function run(cmd, args, timeoutMs = TIMEOUT_MS) {
             console.error(`[downloader] ${cmd} error:`, redactUrlCredentials(stderr || err.message));
           }
           if (
-            /Sign in to confirm your age|age-restricted|inappropriate for some users|does not pass filter/i.test(
+            /Sign in to confirm your age|age-restricted|inappropriate for some users/i.test(
               `${stderr}\n${stdout}`,
             )
           ) {
             return reject(userError(NSFW_BLOCK_MSG, { isContentBlock: true }));
+          }
+          if (/does not pass filter/i.test(`${stderr}\n${stdout}`)) {
+            return reject(classifyMatchFilterError(`${stderr}\n${stdout}`));
           }
           if (
             /Instagram sent an empty media response|login required|rate-limit reached|not available.*logged-in|requested content is not available/i.test(
@@ -334,7 +398,9 @@ export function run(cmd, args, timeoutMs = TIMEOUT_MS) {
  * Returns { video, audio, rFrameRate, duration } using ffprobe.
  */
 export async function probeCodecs(filePath) {
+  await assertSafeLocalMediaHeader(filePath);
   const out = await run("ffprobe", [
+    ...FFMPEG_SAFE_INPUT_PROTOCOLS,
     "-v",
     "error",
     "-show_entries",
@@ -356,42 +422,120 @@ export async function probeCodecs(filePath) {
   };
 }
 
-function isPrivateOrReservedIp(rawIp, allowLoopback = false) {
-  let ip = rawIp.split("%")[0].toLowerCase();
+function isPrivateOrReservedIpv4(ip, allowLoopback = false) {
+  if (!net.isIPv4(ip)) return true;
+  const [a, b, c] = ip.split(".").map(Number);
+  if (a === 127) return !allowLoopback;
+  return (
+    a === 0 ||
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
 
-  if (ip.startsWith("::ffff:")) {
-    const rest = ip.slice(7);
-    const hexMatch = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-    if (hexMatch) {
-      const hi = parseInt(hexMatch[1], 16);
-      const lo = parseInt(hexMatch[2], 16);
-      ip = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-    } else {
-      ip = rest;
-    }
+function expandIpv6(rawIp) {
+  let ip = rawIp.toLowerCase();
+  const lastColon = ip.lastIndexOf(":");
+  if (lastColon !== -1 && ip.slice(lastColon + 1).includes(".")) {
+    const v4Part = ip.slice(lastColon + 1);
+    if (!net.isIPv4(v4Part)) return null;
+    const octets = v4Part.split(".").map(Number);
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    ip = `${ip.slice(0, lastColon + 1)}${hi}:${lo}`;
   }
+
+  const dblIdx = ip.indexOf("::");
+  if (dblIdx !== -1) {
+    if (ip.indexOf("::", dblIdx + 2) !== -1) return null;
+    const left = dblIdx === 0 ? [] : ip.slice(0, dblIdx).split(":");
+    const right = dblIdx + 2 === ip.length ? [] : ip.slice(dblIdx + 2).split(":");
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    const parts = [...left, ...Array(missing).fill("0"), ...right];
+    if (parts.length !== 8) return null;
+    const groups = parts.map((p) => (/^[0-9a-f]{1,4}$/.test(p) ? parseInt(p, 16) : NaN));
+    return groups.some(Number.isNaN) ? null : groups;
+  }
+
+  const parts = ip.split(":");
+  if (parts.length !== 8) return null;
+  const groups = parts.map((p) => (/^[0-9a-f]{1,4}$/.test(p) ? parseInt(p, 16) : NaN));
+  return groups.some(Number.isNaN) ? null : groups;
+}
+
+export function isPrivateOrReservedIp(rawIp, allowLoopback = false) {
+  const ip = String(rawIp || "").split("%")[0].toLowerCase().trim();
+  if (!ip) return true;
 
   if (net.isIPv4(ip)) {
-    const [a, b] = ip.split(".").map(Number);
-    if (a === 127) return !allowLoopback;
-    return (
-      a === 0 ||
-      a === 10 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      a >= 224
-    );
+    return isPrivateOrReservedIpv4(ip, allowLoopback);
   }
 
-  if (ip === "::1" || ip === "0:0:0:0:0:0:0:1") return !allowLoopback;
-  return (
-    ip === "::" ||
-    ip === "0:0:0:0:0:0:0:0" ||
-    /^f[cd][0-9a-f]{2}:/.test(ip) ||
-    /^fe[89ab][0-9a-f]:/.test(ip)
-  );
+  const g = expandIpv6(ip);
+  if (!g) return true; // fail closed on unparseable IP
+
+  // :: unspecified
+  if (g.every((v) => v === 0)) return true;
+
+  // ::1 loopback
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) {
+    return !allowLoopback;
+  }
+
+  // ::/96 deprecated IPv4-compatible
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return true;
+  }
+
+  // ::ffff:0:0/96 IPv4-mapped
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+    const v4 = `${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
+    return isPrivateOrReservedIpv4(v4, allowLoopback);
+  }
+
+  // ::ffff:0:0:0/96 IPv4-translated
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+    return true;
+  }
+
+  // 64:ff9b::/96 (NAT64) and 64:ff9b:1::/48 (local-use NAT64)
+  if (
+    g[0] === 0x0064 &&
+    g[1] === 0xff9b &&
+    ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 0x0001)
+  ) {
+    return true;
+  }
+
+  // 100::/64 discard
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) {
+    return true;
+  }
+
+  // 2001:db8::/32 documentation
+  if (g[0] === 0x2001 && g[1] === 0x0db8) {
+    return true;
+  }
+
+  // 2002::/16 6to4 (check embedded IPv4)
+  if (g[0] === 0x2002) {
+    const v4 = `${g[1] >> 8}.${g[1] & 255}.${g[2] >> 8}.${g[2] & 255}`;
+    return isPrivateOrReservedIpv4(v4, allowLoopback);
+  }
+
+  // fc00::/7 ULA, fe80::/10 link-local, ff00::/8 multicast
+  if ((g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xff00) === 0xff00) {
+    return true;
+  }
+
+  return false;
 }
 
 // shortcut: pre-flight DNS lookup does not pin the IP inside yt-dlp; upgrade to an egress proxy if DNS rebinding is in threat model
@@ -1284,6 +1428,7 @@ async function downloadRawToJobDir(url, jobDir) {
   const rawPath = path.join(jobDir, "video.mp4");
   const out = await run("yt-dlp", [
     "--no-playlist",
+    "--no-live-from-start",
     "--max-filesize",
     "500M",
     "--no-progress",
@@ -1305,7 +1450,7 @@ async function downloadRawToJobDir(url, jobDir) {
   ]);
 
   if (/does not pass filter/i.test(out || "")) {
-    throw userError(NSFW_BLOCK_MSG, { isContentBlock: true });
+    throw classifyMatchFilterError(out);
   }
   const printedTitle = (out || "").trim().split(/\r?\n/).filter(Boolean).pop() || "";
   assertSafeContentMetadata(printedTitle);
@@ -1337,6 +1482,7 @@ export async function ensureWhatsAppCodecs(filePath, jobDir) {
   const ffmpegArgs = needsVideoTranscode
     ? [
         "-y",
+        ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         "-i",
         filePath,
         "-c:v",
@@ -1359,6 +1505,7 @@ export async function ensureWhatsAppCodecs(filePath, jobDir) {
       ]
     : [
         "-y",
+        ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         "-i",
         filePath,
         "-c:v",
@@ -1394,7 +1541,18 @@ export async function ensureMp3Audio(filePath, jobDir) {
   }
 
   const mp3Path = path.join(jobDir, "audio_final.mp3");
-  await run("ffmpeg", ["-y", "-i", filePath, "-vn", "-c:a", "libmp3lame", "-q:a", "2", mp3Path]);
+  await run("ffmpeg", [
+    "-y",
+    ...FFMPEG_SAFE_INPUT_PROTOCOLS,
+    "-i",
+    filePath,
+    "-vn",
+    "-c:a",
+    "libmp3lame",
+    "-q:a",
+    "2",
+    mp3Path,
+  ]);
   await fs.promises.unlink(filePath);
   return mp3Path;
 }
@@ -1405,6 +1563,7 @@ async function extractTikTokAudioViaVideoRewrite(canonicalUrl, jobDir) {
   const outputTemplate = path.join(jobDir, "tt_audio.%(ext)s");
   const out = await run("yt-dlp", [
     "--no-playlist",
+    "--no-live-from-start",
     "--max-filesize",
     "500M",
     "--no-progress",
@@ -1424,7 +1583,7 @@ async function extractTikTokAudioViaVideoRewrite(canonicalUrl, jobDir) {
     videoUrl,
   ]);
   if (/does not pass filter/i.test(out || "")) {
-    throw userError(NSFW_BLOCK_MSG, { isContentBlock: true });
+    throw classifyMatchFilterError(out);
   }
   const printedTitle = (out || "").trim().split(/\r?\n/).filter(Boolean).pop() || "";
   assertSafeContentMetadata(printedTitle);
@@ -1484,6 +1643,7 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
     try {
       out = await run("yt-dlp", [
         "--no-playlist",
+        "--no-live-from-start",
         "--max-filesize",
         "500M",
         "--no-progress",
@@ -1522,7 +1682,7 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
     }
 
     if (/does not pass filter/i.test(out || "")) {
-      throw userError(NSFW_BLOCK_MSG, { isContentBlock: true });
+      throw classifyMatchFilterError(out);
     }
     const printedTitle = (out || "").trim().split(/\r?\n/).filter(Boolean).pop() || "";
     assertSafeContentMetadata(printedTitle);
@@ -1800,6 +1960,7 @@ async function resolveCarouselPost(url, jobDir, existingAudioPath = null, preRes
       const gifMp4 = path.join(jobDir, "gif_loop.mp4");
       await run("ffmpeg", [
         "-y",
+        ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         "-i",
         slides[0],
         "-vf",
@@ -1845,6 +2006,7 @@ async function splitStatusIfOver60s(optimizedFilePath, jobDir) {
   const segmentPattern = path.join(jobDir, "status_part_%03d.mp4");
   await run("ffmpeg", [
     "-y",
+    ...FFMPEG_SAFE_INPUT_PROTOCOLS,
     "-i",
     optimizedFilePath,
     "-c",
@@ -1895,6 +2057,7 @@ export async function buildCarouselStatusVideo(slides, audioPath, jobDir) {
     const normPath = path.join(jobDir, normName);
     await run("ffmpeg", [
       "-y",
+      ...FFMPEG_SAFE_INPUT_PROTOCOLS,
       "-i",
       slides[i],
       "-frames:v",
@@ -1922,11 +2085,12 @@ export async function buildCarouselStatusVideo(slides, audioPath, jobDir) {
   const slideshowPath = path.join(jobDir, "carousel_status.mp4");
   const hasAudio = Boolean(audioPath && fs.existsSync(audioPath));
   const audioInputArgs = hasAudio
-    ? ["-stream_loop", "-1", "-i", audioPath]
+    ? [...FFMPEG_SAFE_INPUT_PROTOCOLS, "-stream_loop", "-1", "-i", audioPath]
     : ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"];
 
   await run("ffmpeg", [
     "-y",
+    ...FFMPEG_SAFE_INPUT_PROTOCOLS,
     "-f",
     "concat",
     "-safe",
@@ -2036,6 +2200,7 @@ export async function optimizeAndSplitForStatus(rawFilePath, jobDir) {
   const optimizedFilePath = path.join(jobDir, "status_opt.mp4");
   await run("ffmpeg", [
     "-y",
+    ...FFMPEG_SAFE_INPUT_PROTOCOLS,
     "-i",
     rawFilePath,
     "-vf",
@@ -2121,5 +2286,146 @@ export async function downloadAndOptimizeForStatus(url) {
     const slideList = carousel.slides || (carousel.filePath ? [carousel.filePath] : []);
     const parts = await buildCarouselStatusVideo(slideList, carousel.audioPath || null, jobDir);
     return { parts, cleanup };
+  });
+}
+
+/**
+ * Fast clipped downloader for `.cscs` sound stickers: downloads only the first
+ * `maxDurationSec` seconds (or audio-only clip) at <=720p, skipping H.264/MP3 transcode.
+ */
+export async function downloadClipForSoundSticker(
+  url,
+  { maxDurationSec = 10, audioOnly = false } = {},
+) {
+  const resolved = await resolveTikTokUrl(url);
+
+  return withJobDir("ssclip", async (jobDir, cleanup) => {
+    if (resolved.isPhotoMode) {
+      if (audioOnly) {
+        let filePath = null;
+        const meta = await extractTikTokPhotoCarousel(resolved.canonicalUrl);
+        if (meta?.audioUrl) {
+          try {
+            const rawAudio = path.join(jobDir, "carousel_audio_raw.bin");
+            await downloadSafeBinary(meta.audioUrl, rawAudio, MAX_AUDIO_BYTES);
+            filePath = rawAudio;
+          } catch {
+            filePath = null;
+          }
+        }
+        if (!filePath) {
+          const rewritten = await extractTikTokAudioViaVideoRewrite(resolved.canonicalUrl, jobDir);
+          if (rewritten) filePath = rewritten.filePath;
+        }
+        if (!filePath) {
+          throw userError("No audio track found in this TikTok photo post");
+        }
+        return { filePath, cleanup };
+      }
+
+      const carousel = await resolveCarouselPost(resolved.canonicalUrl, jobDir);
+      if (!carousel) {
+        throw userError("Could not extract slides from photo carousel post");
+      }
+      return { ...carousel, cleanup };
+    }
+
+    const fmt = audioOnly
+      ? "bestaudio/best"
+      : "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best";
+    const outputTemplate = path.join(jobDir, "clip.%(ext)s");
+    const runSectioned = () =>
+      run(
+        "yt-dlp",
+        [
+          "--no-playlist",
+          "--no-live-from-start",
+          "--max-filesize",
+          "150M",
+          "--no-progress",
+          "--download-sections",
+          `*0-${maxDurationSec}`,
+          ...getYtDlpSecurityArgs(true),
+          "-f",
+          fmt,
+          "--print",
+          "after_move:title",
+          "-o",
+          outputTemplate,
+          "--",
+          resolved.canonicalUrl,
+        ],
+        60_000,
+      );
+
+    let out;
+    try {
+      out = await runSectioned();
+    } catch (err) {
+      if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
+        throw err;
+      }
+      // Retry without --download-sections for extractors that reject section ranges
+      try {
+        out = await run(
+          "yt-dlp",
+          [
+            "--no-playlist",
+            "--no-live-from-start",
+            "--max-filesize",
+            "100M",
+            "--no-progress",
+            ...getYtDlpSecurityArgs(true, "duration <? 600"),
+            "-f",
+            fmt,
+            "--print",
+            "after_move:title",
+            "-o",
+            outputTemplate,
+            "--",
+            resolved.canonicalUrl,
+          ],
+          90_000,
+        );
+      } catch (retryErr) {
+        if (
+          retryErr?.isContentBlock ||
+          retryErr?.isAuthRequired ||
+          /NSFW or age-restricted/i.test(retryErr?.message)
+        ) {
+          throw retryErr;
+        }
+        if (!audioOnly) {
+          const rawCandidate = path.join(jobDir, "clip.mp4");
+          const carousel = await resolveCarouselPost(
+            resolved.canonicalUrl,
+            jobDir,
+            fs.existsSync(rawCandidate) ? rawCandidate : null,
+          );
+          if (carousel) {
+            return { ...carousel, cleanup };
+          }
+        }
+        throw retryErr;
+      }
+    }
+
+    if (/does not pass filter/i.test(out || "")) {
+      throw classifyMatchFilterError(out);
+    }
+    const printedTitle = (out || "").trim().split(/\r?\n/).filter(Boolean).pop() || "";
+    assertSafeContentMetadata(printedTitle);
+
+    const files = (await fs.promises.readdir(jobDir)).filter(
+      (f) => f.startsWith("clip.") && !f.endsWith(".part") && !f.endsWith(".ytdl"),
+    );
+    if (files.length === 0) {
+      throw userError("No media produced (file may exceed size limit or be unavailable)");
+    }
+
+    return {
+      filePath: path.join(jobDir, files[0]),
+      cleanup,
+    };
   });
 }
