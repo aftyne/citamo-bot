@@ -68,7 +68,7 @@ const HELP_TEXT = `🤖 *CITAMO BOT — COMMANDS*
 
 💡 *Supports:* YouTube, TikTok, IG, FB, X, Reddit, SoundCloud & more.`;
 
-const logger = pino({ level: "silent" });
+const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || "warn" });
 
 // Fix #3: Module-level active socket reference updated across reconnects
 let activeSock = null;
@@ -409,6 +409,7 @@ async function startSock() {
         helpCooldowns.set(remoteJid, now);
         setTimeout(() => helpCooldowns.delete(remoteJid), HELP_COOLDOWN_MS).unref?.();
 
+        console.log(`[.chelp] Sending help to ${remoteJid}`);
         sendSafe(remoteJid, { text: HELP_TEXT }, { quoted: msg }).catch((e) =>
           console.error(".chelp handler error:", e),
         );
