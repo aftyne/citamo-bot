@@ -5,6 +5,8 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   extractMessageContent,
   downloadMediaMessage,
+  fetchLatestWaWebVersion,
+  fetchLatestBaileysVersion,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import pino from "pino";
@@ -31,6 +33,7 @@ const MAX_PENDING_MENUS = 100;
 const JOB_COOLDOWN_MS = 5_000;
 const MAX_COOLDOWN_ENTRIES = 500;
 const RECONNECT_DELAY_MS = 3000;
+const MAX_RECONNECT_DELAY_MS = 60_000;
 const MENU_TTL_MS = 120_000; // 2-minute TTL for .cdl interactive selection menus
 const HELP_COOLDOWN_MS = 10_000; // 10-second per-chat cooldown for .chelp / .menu
 const MAX_SENT_IDS = 200;
@@ -270,9 +273,29 @@ function extractPdfDocumentNode(unwrapped) {
   };
 }
 
+let reconnectAttempt = 0;
+let cachedWaVersion = null;
+
+async function resolveWaVersion() {
+  if (cachedWaVersion) return cachedWaVersion;
+  let res = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10_000) });
+  if (!res.isLatest) {
+    res = await fetchLatestBaileysVersion();
+  }
+  cachedWaVersion = res.version;
+  console.log(
+    `Using WhatsApp Web v${res.version.join(".")} (${res.isLatest ? "latest" : "bundled fallback"})`,
+  );
+  return cachedWaVersion;
+}
+
 async function startSock() {
-  const { state, saveCreds } = await useMultiFileAuthState("auth_info_baileys");
+  const [{ state, saveCreds }, version] = await Promise.all([
+    useMultiFileAuthState("auth_info_baileys"),
+    resolveWaVersion(),
+  ]);
   const sock = makeWASocket({
+    version,
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, logger),
@@ -291,6 +314,7 @@ async function startSock() {
     }
     if (connection === "open") {
       activeSock = sock;
+      reconnectAttempt = 0;
       console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .csc, .cdl, .cpng, and .chelp");
     }
     if (connection === "close") {
@@ -318,10 +342,18 @@ async function startSock() {
         return;
       }
 
-      console.log(
-        `Connection closed (code ${statusCode}). Reconnecting in ${RECONNECT_DELAY_MS / 1000}s...`,
+      if (statusCode === 405) {
+        cachedWaVersion = null;
+      }
+      const delayMs = Math.min(
+        RECONNECT_DELAY_MS * 2 ** reconnectAttempt,
+        MAX_RECONNECT_DELAY_MS,
       );
-      setTimeout(() => startSock().catch(console.error), RECONNECT_DELAY_MS);
+      reconnectAttempt += 1;
+      console.log(
+        `Connection closed (code ${statusCode}). Reconnecting in ${delayMs / 1000}s...`,
+      );
+      setTimeout(() => startSock().catch(console.error), delayMs);
     }
   });
 
