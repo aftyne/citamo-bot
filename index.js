@@ -31,6 +31,7 @@ import {
   createSoundSticker,
   convertStickerToMedia,
   installSoundStickerProtoPatch,
+  parseSoundStickerArgs,
   SOUND_STICKER_AUDIO,
   MAX_STICKER_CONVERT_BYTES,
   MAX_SOUND_STICKER_AUDIO_BYTES,
@@ -60,7 +61,7 @@ const CS_USAGE =
 const STICKER_USAGE =
   "Usage: Reply to or caption an image/GIF with `.csc`, or send `.csc <url>`. Add `crop` for a square crop.";
 const SOUND_STICKER_USAGE =
-  "Usage: Reply to or caption a video with `.cscs`, or send `.cscs <url>`. For image + audio, reply to either with `.cscs` (add `crop` for square).";
+  "Usage: Reply to or caption a video with `.cscs`, or send `.cscs <url>`. For image + audio, reply to either with `.cscs`. Optional: `crop`, `1-10s` (default 6s).";
 const STICKER_TO_MEDIA_USAGE =
   "Usage: Reply to a sticker with `.cimg` (PNG), `.cvid` (MP4), or `.cgif` (GIF).";
 const CDL_USAGE =
@@ -77,7 +78,7 @@ const HELP_TEXT = `*Citamo Bot commands*
 
 *Stickers* _(reply, caption, or URL)_
 \`.csc [crop] [url]\`: Static or animated sticker
-\`.cscs [crop] [url]\`: Sticker with sound
+\`.cscs [crop] [1-10s] [url]\`: Sticker with sound (default 6s)
 \`.cimg\`: Sticker to PNG _(reply)_
 \`.cvid\` / \`.cgif\`: Animated sticker to MP4 or GIF _(reply)_
 
@@ -671,10 +672,7 @@ async function startSock() {
           console.error("Sticker handler error:", e),
         );
       } else if (cmd === ".cscs") {
-        const args = tokens.slice(1);
-        const crop = args.some((t) => t.toLowerCase() === "crop");
-        const url = args.find((t) => /^https?:\/\//i.test(t)) || null;
-        handleSoundStickerCommand(msg, content, menuKey, { crop, url }).catch((e) =>
+        handleSoundStickerCommand(msg, content, menuKey, tokens.slice(1)).catch((e) =>
           console.error("Sound sticker handler error:", e),
         );
       } else if (cmd === ".cimg" || cmd === ".cvid" || cmd === ".cgif") {
@@ -949,9 +947,31 @@ function isDirectImageOrPinterestUrl(rawUrl) {
   }
 }
 
-async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
+async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
   const jid = msg.key.remoteJid;
   const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
+
+  let crop;
+  let url;
+  let durationSec;
+  try {
+    ({ crop, url, durationSec } = parseSoundStickerArgs(rawArgs));
+  } catch (err) {
+    console.error("Command .cscs args failed:", err.message);
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      {
+        text: formatUserError(
+          err,
+          "Sound sticker failed",
+          "Sound sticker failed. Try a different file or link.",
+        ),
+      },
+      { quoted: msg },
+    ).catch(() => {});
+    return;
+  }
 
   const directVisual = extractStickerMediaNode(content);
   const directAudio = extractAudioMediaNode(content);
@@ -989,6 +1009,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
       visualTargetMsg,
       visualInfo,
       crop,
+      durationSec,
       originalMsg: msg,
     });
     await sendSafe(
@@ -1009,6 +1030,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
       audioTargetMsg,
       audioInfo,
       crop,
+      durationSec,
       originalMsg: msg,
     });
     await sendSafe(
@@ -1042,6 +1064,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
           audioBuffer,
           audioMime: quotedAudio.mime,
           crop,
+          maxDurationSec: durationSec,
         });
         console.log(
           `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB sound sticker (${result.audioSeconds}s) to ${jid}`,
@@ -1072,6 +1095,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
             visualIsAnimated: true,
             sameVideoSource: true,
             crop,
+            maxDurationSec: durationSec,
           });
           console.log(
             `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB video sound sticker (${result.audioSeconds}s) to ${jid}`,
@@ -1114,6 +1138,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
             visualIsAnimated: true,
             sameVideoSource: true,
             crop,
+            maxDurationSec: durationSec,
           });
           console.log(
             `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB quoted video sound sticker (${result.audioSeconds}s) to ${jid}`,
@@ -1158,6 +1183,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
                 audioBuffer,
                 audioMime: quotedAudio.mime,
                 crop,
+                maxDurationSec: durationSec,
               });
             } catch (err) {
               if (!(err?.isUserSafe && /supported image/i.test(err.message))) {
@@ -1167,7 +1193,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
           }
           if (!result) {
             vidMedia = await downloadClipForSoundSticker(url, {
-              maxDurationSec: 10,
+              maxDurationSec: Math.max(10, durationSec + 2),
               audioOnly: false,
             });
             const srcVisual = vidMedia.filePath || vidMedia.slides?.[0];
@@ -1180,6 +1206,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
               audioBuffer,
               audioMime: quotedAudio.mime,
               crop,
+              maxDurationSec: durationSec,
             });
           }
           console.log(
@@ -1205,7 +1232,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
         await withJobSlot(async () => {
           const [visualBuffer, downloadedAudio] = await Promise.all([
             downloadMediaCapped(quotedTargetMsg, MAX_STICKER_BYTES, "Media is over the 15 MB sticker limit."),
-            downloadClipForSoundSticker(url, { maxDurationSec: 12, audioOnly: true }),
+            downloadClipForSoundSticker(url, { maxDurationSec: Math.max(10, durationSec + 2), audioOnly: true }),
           ]);
           audioMedia = downloadedAudio;
           const result = await createSoundSticker({
@@ -1215,6 +1242,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
             audioPath: audioMedia.filePath,
             audioMime: "",
             crop,
+            maxDurationSec: durationSec,
           });
           console.log(
             `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB visual+URL sound sticker (${result.audioSeconds}s) to ${jid}`,
@@ -1235,7 +1263,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
       try {
         await withJobSlot(async () => {
           vidMedia = await downloadClipForSoundSticker(url, {
-            maxDurationSec: 10,
+            maxDurationSec: Math.max(10, durationSec + 2),
             audioOnly: false,
           });
           let result;
@@ -1249,6 +1277,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
               audioPath: vidMedia.audioPath,
               audioMime: "audio/mpeg",
               crop,
+              maxDurationSec: durationSec,
             });
           } else {
             try {
@@ -1258,6 +1287,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
                 visualIsAnimated: true,
                 sameVideoSource: true,
                 crop,
+                maxDurationSec: durationSec,
               });
             } catch (err) {
               if (err?.code === "NO_AUDIO") {
@@ -1346,6 +1376,7 @@ async function handleSoundStickerPair(msg, entry, { targetMsg, mediaInfo }) {
           audioBuffer,
           audioMime: audioInfo.mime,
           crop: entry.crop,
+          maxDurationSec: entry.durationSec,
         });
       } catch (err) {
         if (err?.code === "NO_AUDIO") {

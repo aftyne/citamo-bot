@@ -10,8 +10,11 @@ import { TEMP_ROOT } from "./downloader.js";
 import {
   createSoundSticker,
   installSoundStickerProtoPatch,
+  parseSoundStickerArgs,
   SOUND_STICKER_AUDIO,
+  SOUND_STICKER_DEFAULT_DURATION_SEC,
   SOUND_STICKER_EMOJI,
+  SOUND_STICKER_MAX_DURATION_SEC,
 } from "./sticker.js";
 
 function dumpWireFields(buf) {
@@ -153,7 +156,7 @@ async function runTests() {
 
     await assert.rejects(
       () => createSoundSticker({}),
-      (err) => err?.isUserSafe === true && /No visual media/i.test(err.message),
+      (err) => err?.isUserSafe === true && /image, GIF, or video/i.test(err.message),
     );
     await assert.rejects(
       () =>
@@ -161,7 +164,7 @@ async function runTests() {
           visualBuffer: Buffer.from("fake-image"),
           visualMime: "image/png",
         }),
-      (err) => err?.isUserSafe === true && /No audio source/i.test(err.message),
+      (err) => err?.isUserSafe === true && /voice note, audio file, or video/i.test(err.message),
     );
     await assert.rejects(
       () =>
@@ -182,6 +185,48 @@ async function runTests() {
     );
     assert.deepEqual(leaked, []);
     console.log("✅ Test 2 passed: createSoundSticker validation & temp dir cleanup");
+  }
+
+  // 2b. parseSoundStickerArgs defaults, order-independence, and 1-10s validation
+  {
+    assert.deepEqual(parseSoundStickerArgs([]), {
+      crop: false,
+      url: null,
+      durationSec: SOUND_STICKER_DEFAULT_DURATION_SEC,
+    });
+    assert.equal(SOUND_STICKER_DEFAULT_DURATION_SEC, 6);
+    assert.equal(SOUND_STICKER_MAX_DURATION_SEC, 10);
+
+    assert.deepEqual(parseSoundStickerArgs(["10s"]), {
+      crop: false,
+      url: null,
+      durationSec: 10,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["10"]), {
+      crop: false,
+      url: null,
+      durationSec: 10,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["8s", "crop", "https://example.com/v.mp4"]), {
+      crop: true,
+      url: "https://example.com/v.mp4",
+      durationSec: 8,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["crop", "https://example.com/v.mp4", "1"]), {
+      crop: true,
+      url: "https://example.com/v.mp4",
+      durationSec: 1,
+    });
+
+    for (const bad of ["0", "0s", "11", "15s", "-3", "-3s", "3.5s"]) {
+      assert.throws(
+        () => parseSoundStickerArgs([bad]),
+        (err) => err?.isUserSafe === true && /1 to 10 seconds/i.test(err.message),
+        `Expected invalid duration "${bad}" to throw`,
+      );
+    }
+
+    console.log("✅ Test 2b passed: parseSoundStickerArgs defaults & 1-10s validation");
   }
 
   // 3. Optional live ffmpeg test (skips gracefully if ffmpeg is absent on local PATH)
@@ -249,7 +294,105 @@ async function runTests() {
           (err) => err?.isUserSafe === true && err?.code === "NO_AUDIO",
         );
 
-        console.log("✅ Test 3 passed: live ffmpeg sound sticker creation & silent video NO_AUDIO detection");
+        // Extended 12s sources: default 6s vs opt-in 10s + dense noise 500 KB fallback
+        const longVidPath = path.join(tmpDir, "long_with_audio.mp4");
+        const staticPngPath = path.join(tmpDir, "static.png");
+        const longAudioPath = path.join(tmpDir, "long_audio.mp3");
+        const denseNoisePath = path.join(tmpDir, "dense_noise.mp4");
+
+        await execFilePromise("ffmpeg", [
+          "-y",
+          "-f", "lavfi", "-i", "color=c=green:s=640x360:d=12",
+          "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+          "-c:v", "libx264", "-pix_fmt", "yuv420p",
+          "-c:a", "aac",
+          longVidPath,
+        ]);
+        await execFilePromise("ffmpeg", [
+          "-y",
+          "-f", "lavfi", "-i", "color=c=orange:s=512x512:d=1",
+          "-vframes", "1",
+          staticPngPath,
+        ]);
+        await execFilePromise("ffmpeg", [
+          "-y",
+          "-f", "lavfi", "-i", "sine=frequency=520:duration=12",
+          "-c:a", "libmp3lame", "-q:a", "4",
+          longAudioPath,
+        ]);
+        await execFilePromise("ffmpeg", [
+          "-y",
+          "-f", "lavfi", "-i", "nullsrc=s=512x512:r=15:d=12,noise=alls=100:allf=t+u",
+          "-f", "lavfi", "-i", "sine=frequency=660:duration=12",
+          "-c:v", "libx264", "-pix_fmt", "yuv420p",
+          "-c:a", "aac",
+          denseNoisePath,
+        ]);
+
+        const longVid = await fs.promises.readFile(longVidPath);
+        const staticPng = await fs.promises.readFile(staticPngPath);
+        const longAudio = await fs.promises.readFile(longAudioPath);
+        const denseNoise = await fs.promises.readFile(denseNoisePath);
+
+        const defVidRes = await createSoundSticker({
+          visualBuffer: longVid,
+          visualMime: "video/mp4",
+          sameVideoSource: true,
+        });
+        assert.equal(defVidRes.audioSeconds, 6);
+        assert.ok(defVidRes.stickerBuffer.length <= 500 * 1024);
+
+        const defImgRes = await createSoundSticker({
+          visualBuffer: staticPng,
+          visualMime: "image/png",
+          audioBuffer: longAudio,
+          audioMime: "audio/mpeg",
+        });
+        assert.equal(defImgRes.audioSeconds, 6);
+        assert.equal(defImgRes.isAnimated, false);
+
+        const tenVidRes = await createSoundSticker({
+          visualBuffer: longVid,
+          visualMime: "video/mp4",
+          sameVideoSource: true,
+          maxDurationSec: 10,
+        });
+        assert.equal(tenVidRes.audioSeconds, 10);
+        assert.equal(tenVidRes.isAnimated, true);
+        assert.ok(tenVidRes.stickerBuffer.length <= 500 * 1024);
+
+        const tenImgRes = await createSoundSticker({
+          visualBuffer: staticPng,
+          visualMime: "image/png",
+          audioBuffer: longAudio,
+          audioMime: "audio/mpeg",
+          maxDurationSec: 10,
+        });
+        assert.equal(tenImgRes.audioSeconds, 10);
+        assert.equal(tenImgRes.isAnimated, false);
+
+        const denseRes = await createSoundSticker({
+          visualBuffer: denseNoise,
+          visualMime: "video/mp4",
+          sameVideoSource: true,
+          maxDurationSec: 10,
+        });
+        assert.equal(denseRes.audioSeconds, 10);
+        assert.ok(denseRes.stickerBuffer.length <= 500 * 1024);
+
+        await assert.rejects(
+          () =>
+            createSoundSticker({
+              visualBuffer: staticPng,
+              visualMime: "image/png",
+              audioBuffer: longAudio,
+              audioMime: "audio/mpeg",
+              maxDurationSec: 15,
+            }),
+          (err) => err?.isUserSafe === true && /1 to 10 seconds/i.test(err.message),
+        );
+
+        console.log("✅ Test 3 passed: live ffmpeg sound sticker creation, 6s default, 10s opt-in, & dense noise fallback");
       } finally {
         await fs.promises.rm(tmpDir, { recursive: true, force: true });
       }

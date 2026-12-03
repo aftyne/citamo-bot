@@ -24,8 +24,8 @@ const ANIMATED_MAX_BYTES = 485 * 1024; // < 500 KB target (with EXIF headroom) f
 export const MAX_STICKER_CONVERT_BYTES = 2 * 1024 * 1024; // 2 MB max input sticker size for .cimg/.cvid/.cgif
 export const MAX_SOUND_STICKER_AUDIO_BYTES = 15 * 1024 * 1024; // 15 MB incoming audio ceiling
 const SOUND_STICKER_AUDIO_MAX_BYTES = 900 * 1024; // < ~983 KB / 1 MB WhatsApp sound-sticker audio limit
-const SOUND_STICKER_VIDEO_DURATION_SEC = 6;
-const SOUND_STICKER_AUDIO_DURATION_SEC = 10;
+export const SOUND_STICKER_DEFAULT_DURATION_SEC = 6;
+export const SOUND_STICKER_MAX_DURATION_SEC = 10;
 const MAX_ANIMATED_FRAMES = 150;
 const MAX_OUTPUT_DURATION_SEC = 10;
 const MAX_STICKER_INPUT_EDGE = 8192;
@@ -475,6 +475,15 @@ export async function fetchImageFromUrl(
   return { inputPath, isAnimated, contentType };
 }
 
+function buildAnimatedFilter(innerSize, crop, fps) {
+  if (innerSize === 512) {
+    return `${crop ? CROP_FILTER : FIT_FILTER},fps=${fps}`;
+  }
+  return crop
+    ? `scale=${innerSize}:${innerSize}:force_original_aspect_ratio=increase,crop=${innerSize}:${innerSize},scale=512:512,format=rgba,fps=${fps}`
+    : `scale=${innerSize}:${innerSize}:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=${fps}`;
+}
+
 /**
  * Convert an image or short clip into a 512x512 WhatsApp WebP sticker,
  * stepping down encoding quality to respect <100 KB (static) or <500 KB (animated).
@@ -482,7 +491,7 @@ export async function fetchImageFromUrl(
 export async function convertToStickerWebp(
   inputPath,
   outputPath,
-  { isAnimated = false, crop = false } = {},
+  { isAnimated = false, crop = false, maxDurationSec = 6 } = {},
 ) {
   const baseFilter = crop ? CROP_FILTER : FIT_FILTER;
 
@@ -515,23 +524,36 @@ export async function convertToStickerWebp(
     return outputPath;
   }
 
-  // Animated pipeline (< 500 KB ceiling, max 6s, 15fps)
-  const animatedFilter = `${baseFilter},fps=15`;
-  const qualities = [65, 45, 25, 12];
-  for (const q of qualities) {
+  // Animated pipeline (< 500 KB ceiling); preserve 512px@15fps for <=6s, step down for 7-10s
+  const passes =
+    maxDurationSec <= 6
+      ? [
+          ...[65, 45, 25, 12].map((q) => ({ duration: maxDurationSec, innerSize: 512, fps: 15, compressionLevel: 4, quality: q })),
+          { duration: Math.min(maxDurationSec, 5), innerSize: 384, fps: 10, compressionLevel: 6, quality: 10 },
+        ]
+      : [
+          ...[55, 35, 18].map((q) => ({ duration: maxDurationSec, innerSize: 512, fps: 12, compressionLevel: 4, quality: q })),
+          ...[25, 12].map((q) => ({ duration: maxDurationSec, innerSize: 384, fps: 10, compressionLevel: 5, quality: q })),
+          { duration: maxDurationSec, innerSize: 320, fps: 8, compressionLevel: 6, quality: 10 },
+          // Fallback to shorter WebP loop if dense 7-10s footage still exceeds 485 KB
+          { duration: 6, innerSize: 384, fps: 10, compressionLevel: 6, quality: 12 },
+          { duration: 5, innerSize: 384, fps: 10, compressionLevel: 6, quality: 10 },
+        ];
+
+  for (const pass of passes) {
     await run(
       'ffmpeg',
       [
         '-y',
-        '-t', '6',
+        '-t', String(pass.duration),
         ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         '-i', inputPath,
-        '-vf', animatedFilter,
+        '-vf', buildAnimatedFilter(pass.innerSize, crop, pass.fps),
         '-loop', '0',
         '-c:v', 'libwebp',
         '-lossless', '0',
-        '-compression_level', '4',
-        '-q:v', String(q),
+        '-compression_level', String(pass.compressionLevel),
+        '-q:v', String(pass.quality),
         '-preset', 'default',
         '-map_metadata', '-1',
         '-an',
@@ -544,32 +566,6 @@ export async function convertToStickerWebp(
       return outputPath;
     }
   }
-
-  // Final fallback for dense animations: 10 fps + 384x384 inner detail padded to 512x512
-  const fallbackFilter = crop
-    ? 'scale=384:384:force_original_aspect_ratio=increase,crop=384:384,scale=512:512,format=rgba,fps=10'
-    : 'scale=384:384:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=10';
-
-  await run(
-    'ffmpeg',
-    [
-      '-y',
-      '-t', '5',
-      ...FFMPEG_SAFE_INPUT_PROTOCOLS,
-      '-i', inputPath,
-      '-vf', fallbackFilter,
-      '-loop', '0',
-      '-c:v', 'libwebp',
-      '-lossless', '0',
-      '-compression_level', '6',
-      '-q:v', '10',
-      '-preset', 'default',
-      '-map_metadata', '-1',
-      '-an',
-      outputPath,
-    ],
-    STICKER_FFMPEG_TIMEOUT_MS,
-  );
   return outputPath;
 }
 
@@ -909,13 +905,42 @@ export async function probeAudioStream(filePath, { skipHeaderCheck = false } = {
 }
 
 /**
+ * Parse `.cscs` order-independent arguments: optional `crop`, optional duration (`1`-`10` / `1s`-`10s`), and URL.
+ */
+export function parseSoundStickerArgs(tokens = []) {
+  let crop = false;
+  let url = null;
+  let durationSec = SOUND_STICKER_DEFAULT_DURATION_SEC;
+
+  for (const token of tokens) {
+    const lower = token.toLowerCase();
+    if (lower === 'crop') {
+      crop = true;
+    } else if (!url && /^https?:\/\//i.test(token)) {
+      url = token;
+    } else if (/^-?\d+(?:\.\d+)?s?$/i.test(token)) {
+      if (!/^\d+s?$/i.test(token)) {
+        throw userError('Sound sticker duration must be 1 to 10 seconds (for example `.cscs 10s`).');
+      }
+      const n = Number.parseInt(token, 10);
+      if (n < 1 || n > SOUND_STICKER_MAX_DURATION_SEC) {
+        throw userError('Sound sticker duration must be 1 to 10 seconds (for example `.cscs 10s`).');
+      }
+      durationSec = n;
+    }
+  }
+
+  return { crop, url, durationSec };
+}
+
+/**
  * Transcode an audio or video source's first audio stream into WhatsApp-compatible
  * Ogg/Opus (`audio/ogg; codecs=opus`) capped under `SOUND_STICKER_AUDIO_MAX_BYTES`.
  */
 export async function convertToSoundStickerAudio(
   inputPath,
   outputPath,
-  { maxDurationSec = SOUND_STICKER_AUDIO_DURATION_SEC, skipProbe = false } = {},
+  { maxDurationSec = SOUND_STICKER_DEFAULT_DURATION_SEC, skipProbe = false } = {},
 ) {
   if (!skipProbe) {
     const probe = await probeAudioStream(inputPath);
@@ -1000,9 +1025,18 @@ export async function createSoundSticker({
   audioPath = null,
   sameVideoSource = false,
   crop = false,
+  maxDurationSec = SOUND_STICKER_DEFAULT_DURATION_SEC,
   packName = 'Citamo Bot',
   author = 'citamo-bot',
 } = {}) {
+  if (
+    !Number.isInteger(maxDurationSec) ||
+    maxDurationSec < 1 ||
+    maxDurationSec > SOUND_STICKER_MAX_DURATION_SEC
+  ) {
+    throw userError('Sound sticker duration must be 1 to 10 seconds (for example `.cscs 10s`).');
+  }
+
   const jobDir = path.join(TEMP_ROOT, `soundsticker_${crypto.randomUUID()}`);
   fs.mkdirSync(jobDir, { recursive: true });
 
@@ -1063,9 +1097,9 @@ export async function createSoundSticker({
     const oggPath = path.join(jobDir, 'audio.ogg');
 
     const encodeVisual = async () => {
-      await convertToStickerWebp(resolvedVisualPath, webpPath, { isAnimated: animated, crop });
+      await convertToStickerWebp(resolvedVisualPath, webpPath, { isAnimated: animated, crop, maxDurationSec });
       const rawWebp = await fs.promises.readFile(webpPath);
-      const { buffer: finalWebpBuffer, animDurationSec } = await applyStickerExifAndDuration(
+      const { buffer: finalWebpBuffer } = await applyStickerExifAndDuration(
         rawWebp,
         { packName, author },
       );
@@ -1073,51 +1107,22 @@ export async function createSoundSticker({
       if (finalWebpBuffer.length > maxBytes) {
         throw userError('Sticker is too large for WhatsApp (max 100 KB static, 500 KB animated). Try a shorter clip.');
       }
-      return { finalWebpBuffer, animDurationSec };
+      return finalWebpBuffer;
     };
 
-    if (sameVideoSource) {
-      if (!visualProbe.hasAudio) {
-        const err = userError('This media has no audio track.');
-        err.code = 'NO_AUDIO';
-        throw err;
-      }
-
-      const { finalWebpBuffer, animDurationSec } = await encodeVisual();
-      const maxAudioDurationSec =
-        animated && animDurationSec
-          ? Math.min(SOUND_STICKER_VIDEO_DURATION_SEC, Math.max(1, Number(animDurationSec.toFixed(2))))
-          : animated
-            ? SOUND_STICKER_VIDEO_DURATION_SEC
-            : SOUND_STICKER_AUDIO_DURATION_SEC;
-
-      const { seconds, debugMeta } = await convertToSoundStickerAudio(resolvedAudioPath, oggPath, {
-        maxDurationSec: maxAudioDurationSec,
-        skipProbe: true,
-      });
-      const finalAudioBuffer = await fs.promises.readFile(oggPath);
-
-      return {
-        stickerBuffer: finalWebpBuffer,
-        audioBuffer: finalAudioBuffer,
-        audioSeconds: seconds,
-        isAnimated: animated,
-        audioDebug: debugMeta,
-      };
-    }
-
-    // Separate visual + audio: fail fast on silent audio, then encode WebP & Opus in parallel
-    const audioProbe = await probeAudioStream(resolvedAudioPath, { skipHeaderCheck: true });
-    if (!audioProbe.hasAudio) {
+    const hasAudio = sameVideoSource
+      ? visualProbe.hasAudio
+      : (await probeAudioStream(resolvedAudioPath, { skipHeaderCheck: true })).hasAudio;
+    if (!hasAudio) {
       const err = userError('This media has no audio track.');
       err.code = 'NO_AUDIO';
       throw err;
     }
 
-    const [{ finalWebpBuffer }, { seconds, debugMeta }] = await Promise.all([
+    const [finalWebpBuffer, { seconds, debugMeta }] = await Promise.all([
       encodeVisual(),
       convertToSoundStickerAudio(resolvedAudioPath, oggPath, {
-        maxDurationSec: SOUND_STICKER_AUDIO_DURATION_SEC,
+        maxDurationSec,
         skipProbe: true,
       }),
     ]);
