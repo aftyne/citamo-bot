@@ -314,7 +314,7 @@ async function sendSafe(jid, content, options) {
 
 async function sendSoundStickerSafe(
   jid,
-  { stickerBuffer, isAnimated, audioBuffer, audioSeconds },
+  { stickerBuffer, isAnimated, audioBuffer, audioSeconds, audioDebug },
   options = {},
 ) {
   const sock = await getReadySock();
@@ -359,6 +359,10 @@ async function sendSoundStickerSafe(
 
   fullMsg.message.stickerMessage[SOUND_STICKER_AUDIO] = audioMedia.audioMessage;
   rememberSentId(fullMsg.key?.id);
+  // temporary debug log for iOS .cscs audio investigation
+  console.log(
+    `[.cscs debug] audio=${(audioBuffer.length / 1024).toFixed(1)}KB seconds=${audioSeconds} animated=${Boolean(isAnimated)} sticker=${(stickerBuffer.length / 1024).toFixed(1)}KB meta=${JSON.stringify(audioDebug || null)}`,
+  );
   await sock.relayMessage(jid, fullMsg.message, { messageId: fullMsg.key.id });
   return fullMsg;
 }

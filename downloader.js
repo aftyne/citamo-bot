@@ -2854,8 +2854,30 @@ export async function downloadClipForSoundSticker(
       throw userError("No media produced (file may exceed size limit or be unavailable)");
     }
 
+    const clipPath = path.join(jobDir, files[0]);
+    if (!audioOnly) {
+      const { video } = await probeCodecs(clipPath);
+      if (!video) {
+        await fs.promises.unlink(clipPath).catch(() => {});
+        if (!tikWmAttempted && (isTikTokUrl(url) || isTikTokUrl(resolved.canonicalUrl))) {
+          const tikwmClip = await handleTikWmClip().catch((fbErr) => {
+            if (fbErr?.isContentBlock || /NSFW or age-restricted/i.test(fbErr?.message)) throw fbErr;
+            return null;
+          });
+          if (tikwmClip) return tikwmClip;
+        }
+        if (!(tikWmAttempted && isTikTokUrl(url))) {
+          const carousel = await resolveCarouselPost(resolved.canonicalUrl, jobDir, null);
+          if (carousel) {
+            return { ...carousel, cleanup };
+          }
+        }
+        throw userError("No video stream found in URL");
+      }
+    }
+
     return {
-      filePath: path.join(jobDir, files[0]),
+      filePath: clipPath,
       cleanup,
     };
   });

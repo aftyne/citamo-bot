@@ -501,6 +501,7 @@ export async function convertToStickerWebp(
           '-lossless', '0',
           '-compression_level', '6',
           '-q:v', String(q),
+          '-map_metadata', '-1',
           '-an',
           outputPath,
         ],
@@ -532,6 +533,7 @@ export async function convertToStickerWebp(
         '-compression_level', '4',
         '-q:v', String(q),
         '-preset', 'default',
+        '-map_metadata', '-1',
         '-an',
         outputPath,
       ],
@@ -562,6 +564,7 @@ export async function convertToStickerWebp(
       '-compression_level', '6',
       '-q:v', '10',
       '-preset', 'default',
+      '-map_metadata', '-1',
       '-an',
       outputPath,
     ],
@@ -862,7 +865,7 @@ export async function probeAudioStream(filePath, { skipHeaderCheck = false } = {
       [
         ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         '-v', 'error',
-        '-show_entries', 'format=format_name,duration:stream=codec_type,codec_name',
+        '-show_entries', 'format=format_name,duration,start_time:stream=codec_type,codec_name,sample_rate,channels:stream_tags',
         '-of', 'json',
         filePath,
       ],
@@ -878,15 +881,30 @@ export async function probeAudioStream(filePath, { skipHeaderCheck = false } = {
       throw userError('Unsupported or unsafe media file format.');
     }
     const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
-    const hasAudio = streams.some((s) => s.codec_type === 'audio');
+    const audioStream = streams.find((s) => s.codec_type === 'audio');
+    const hasAudio = Boolean(audioStream);
     const dur = Number(parsed.format?.duration ?? 0);
+    const startTimeRaw = Number(parsed.format?.start_time);
     return {
       hasAudio,
       durationSec: Number.isFinite(dur) && dur > 0 ? dur : 0,
+      startTime: Number.isFinite(startTimeRaw) ? startTimeRaw : null,
+      codec: audioStream?.codec_name ?? null,
+      sampleRate: audioStream?.sample_rate ? Number(audioStream.sample_rate) : null,
+      channels: audioStream?.channels ? Number(audioStream.channels) : null,
+      tagKeys: Object.keys(audioStream?.tags || {}),
     };
   } catch (err) {
     if (err?.isUserSafe) throw err;
-    return { hasAudio: false, durationSec: 0 };
+    return {
+      hasAudio: false,
+      durationSec: 0,
+      startTime: null,
+      codec: null,
+      sampleRate: null,
+      channels: null,
+      tagKeys: [],
+    };
   }
 }
 
@@ -918,7 +936,13 @@ export async function convertToSoundStickerAudio(
         '-i', inputPath,
         '-t', String(maxDurationSec),
         '-vn',
+        '-sn',
+        '-dn',
         '-map', '0:a:0',
+        '-map_metadata', '-1',
+        '-map_metadata:s:a', '-1',
+        '-map_chapters', '-1',
+        '-af', 'aresample=async=1:first_pts=0,asetpts=N/SR/TB',
         '-c:a', 'libopus',
         '-ar', '48000',
         '-ac', '1',
@@ -937,7 +961,20 @@ export async function convertToSoundStickerAudio(
         1,
         Math.min(Math.ceil(maxDurationSec), Math.round(outProbe.durationSec || 1)),
       );
-      return { outputPath, seconds };
+      return {
+        outputPath,
+        seconds,
+        debugMeta: {
+          bitrate,
+          sizeBytes: size,
+          durationSec: Number(outProbe.durationSec.toFixed(3)),
+          startTime: outProbe.startTime,
+          codec: outProbe.codec,
+          sampleRate: outProbe.sampleRate,
+          channels: outProbe.channels,
+          tagKeys: outProbe.tagKeys,
+        },
+      };
     }
   }
 
@@ -1054,7 +1091,7 @@ export async function createSoundSticker({
             ? SOUND_STICKER_VIDEO_DURATION_SEC
             : SOUND_STICKER_AUDIO_DURATION_SEC;
 
-      const { seconds } = await convertToSoundStickerAudio(resolvedAudioPath, oggPath, {
+      const { seconds, debugMeta } = await convertToSoundStickerAudio(resolvedAudioPath, oggPath, {
         maxDurationSec: maxAudioDurationSec,
         skipProbe: true,
       });
@@ -1065,6 +1102,7 @@ export async function createSoundSticker({
         audioBuffer: finalAudioBuffer,
         audioSeconds: seconds,
         isAnimated: animated,
+        audioDebug: debugMeta,
       };
     }
 
@@ -1076,7 +1114,7 @@ export async function createSoundSticker({
       throw err;
     }
 
-    const [{ finalWebpBuffer }, { seconds }] = await Promise.all([
+    const [{ finalWebpBuffer }, { seconds, debugMeta }] = await Promise.all([
       encodeVisual(),
       convertToSoundStickerAudio(resolvedAudioPath, oggPath, {
         maxDurationSec: SOUND_STICKER_AUDIO_DURATION_SEC,
@@ -1090,6 +1128,7 @@ export async function createSoundSticker({
       audioBuffer: finalAudioBuffer,
       audioSeconds: seconds,
       isAnimated: animated,
+      audioDebug: debugMeta,
     };
   } finally {
     await fs.promises.rm(jobDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
