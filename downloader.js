@@ -42,7 +42,7 @@ const STATUS_SCALE_FILTER =
 const NSFW_TLD_REGEX = /\.(xxx|porn|sex|adult|cam)$/i;
 const NSFW_PATH_REGEX = /(?:\/nsfw\/|\br\/nsfw\b|\b(?:hentai|rule34|xvideos|pornhub)\b)/i;
 const NSFW_TITLE_REGEX = /\b(nsfw|18\+|porn|hentai|xxx|sex tape|onlyfans|nude|nudes)\b/i;
-const NSFW_BLOCK_MSG = "This media is blocked (NSFW or age-restricted content is not allowed).";
+const NSFW_BLOCK_MSG = "Blocked: NSFW or age-restricted content is not allowed.";
 
 const BLOCKED_NSFW_HOSTS = new Set([
   "pornhub",
@@ -184,7 +184,7 @@ export const ALLOWED_MEDIA_DOMAINS = [
 ];
 
 const AUTH_REQUIRED_MSG =
-  "This post requires login or is private/unavailable. Set YTDLP_COOKIES_FILE (or YTDLP_COOKIES_FROM_BROWSER) to access login-walled Instagram posts.";
+  "This post is private, unavailable, or requires login.";
 const COOKIES_BROWSER_REGEX = /^[a-z0-9_-]+(?::[a-z0-9_ .+-]+)?$/i;
 let warnedMissingCookies = false;
 
@@ -292,7 +292,7 @@ export async function assertSafeLocalMediaHeader(filePath) {
     prefix.startsWith("<mpd") ||
     /^v=0(?:\r?\n|$)/.test(prefix)
   ) {
-    throw userError("Unsupported or unsafe media file format.");
+    throw userError("Unsupported or unsafe media file.");
   }
 }
 
@@ -348,7 +348,7 @@ export function run(cmd, args, timeoutMs = TIMEOUT_MS) {
         clearTimeout(timer);
         if (timedOut) {
           console.error(`[downloader] ${cmd} timed out after ${timeoutMs / 1000}s`);
-          return reject(userError(`Download or processing timed out after ${timeoutMs / 1000}s`));
+          return reject(userError(`Timed out after ${timeoutMs / 1000}s. Try a shorter clip.`));
         }
         if (err) {
           if (!(cmd === "yt-dlp" && /No video formats found/i.test(stderr || ""))) {
@@ -422,7 +422,7 @@ export async function probeCodecs(filePath) {
     .map((t) => t.trim())
     .filter(Boolean);
   if (formatTokens.some((t) => UNSAFE_FFMPEG_FORMATS.has(t))) {
-    throw userError("Unsupported or unsafe media file format.");
+    throw userError("Unsupported or unsafe media file.");
   }
 
   const streams = parsed.streams || [];
@@ -430,7 +430,7 @@ export async function probeCodecs(filePath) {
   const width = Number(videoStream?.width || 0);
   const height = Number(videoStream?.height || 0);
   if (width > 8192 || height > 8192 || width * height > 33_554_432) {
-    throw userError("Media dimensions exceed the 8192px / 32 MP safety cap.");
+    throw userError("Image is too large (max 8192px or 32 MP).");
   }
 
   const audioStream = streams.find((s) => s.codec_type === "audio");
@@ -568,32 +568,32 @@ export async function assertSafePublicUrl(
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw userError("Invalid URL");
+    throw userError("Invalid URL.");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw userError("URL must start with http:// or https://");
+    throw userError("URL must start with http:// or https://.");
   }
   if (parsed.username || parsed.password) {
-    throw userError("URLs with embedded credentials are not allowed.");
+    throw userError("Blocked: URLs with embedded credentials are not allowed.");
   }
 
   const allowLoopback = allowLoopbackForTests || process.env.ALLOW_LOOPBACK_TESTS === "1";
   const rawHost = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (!rawHost) {
-    throw userError("Invalid URL");
+    throw userError("Invalid URL.");
   }
   const host = rawHost.replace(/^www\./, "");
 
   if (!allowLoopback && (host === "localhost" || host.endsWith(".localhost"))) {
-    throw userError("Blocked private or local URL");
+    throw userError("Blocked private or local URL.");
   }
 
   if (net.isIP(rawHost)) {
     if (isPrivateOrReservedIp(rawHost, allowLoopback)) {
-      throw userError("Blocked private or local URL");
+      throw userError("Blocked private or local URL.");
     }
     if (!allowLoopback) {
-      throw userError("Raw IP URLs are blocked to prevent IP leaks.");
+      throw userError("Raw IP URLs are blocked. Use a domain link instead.");
     }
     return parsed;
   }
@@ -610,7 +610,7 @@ export async function assertSafePublicUrl(
 
   // Layer 2: Block known IP-grabber, webhook, and canary domains (before DNS lookup)
   if (BLOCKED_GRABBER_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))) {
-    throw userError("Blocked IP grabber or untrusted tracking domain.");
+    throw userError("Blocked IP grabber or tracking domain.");
   }
 
   // Layer 3: Strict verified media domain allowlist (prevents DNS-level IP leaks to unknown servers)
@@ -622,14 +622,14 @@ export async function assertSafePublicUrl(
     !ALLOWED_MEDIA_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))
   ) {
     throw userError(
-      "Unsupported domain. Only verified platforms (YouTube, TikTok, Instagram, Facebook, X, Reddit, etc.) are allowed.",
+      "Unsupported domain. Send a link from YouTube, TikTok, Instagram, Facebook, X, Reddit, Pinterest, or SoundCloud.",
     );
   }
 
   const records = await dns.promises.lookup(rawHost, { all: true, verbatim: true });
 
   if (!records.length || records.some((r) => isPrivateOrReservedIp(r.address, allowLoopback))) {
-    throw userError("Blocked private or local URL");
+    throw userError("Blocked private or local URL.");
   }
 
   return parsed;
@@ -756,7 +756,7 @@ export async function resolveTikTokUrl(url, { allowLoopbackForTests = false } = 
         const location = res.headers.get("location");
         res.body?.cancel?.().catch(() => {});
         if (!location || hop === CAROUSEL_MAX_REDIRECTS) {
-          throw userError("Too many or invalid redirects");
+          throw userError("Too many or invalid redirects.");
         }
         const nextUrl = new URL(location, currentParsed).toString();
         if (isTikTokGeoBlockRedirect(nextUrl)) {
@@ -1160,7 +1160,7 @@ export async function resolvePinterestMedia(url) {
         const location = res.headers.get("location");
         res.body?.cancel?.().catch(() => {});
         if (!location || hop === CAROUSEL_MAX_REDIRECTS) {
-          throw userError("Too many or invalid redirects");
+          throw userError("Too many or invalid redirects.");
         }
         const nextUrl = new URL(location, currentParsed).toString();
         currentParsed = await assertSafePublicUrl(nextUrl);
@@ -1707,7 +1707,7 @@ async function downloadRawToJobDir(url, jobDir, { maxDurationSec = 1800 } = {}) 
   assertSafeContentMetadata(printedTitle);
 
   if (!fs.existsSync(rawPath)) {
-    throw userError("No file produced (video may exceed 500 MB or be unavailable)");
+    throw userError("Could not download video. It may be unavailable or over 500 MB.");
   }
   return rawPath;
 }
@@ -1719,7 +1719,7 @@ async function downloadRawToJobDir(url, jobDir, { maxDurationSec = 1800 } = {}) 
 export async function ensureWhatsAppCodecs(filePath, jobDir) {
   const { video, audio } = await probeCodecs(filePath);
   if (!video) {
-    throw userError("No video stream found in URL");
+    throw userError("No video found at that link.");
   }
 
   const needsVideoTranscode = video !== "h264";
@@ -1880,7 +1880,7 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
         }
       }
       if (!filePath) {
-        throw userError("No audio track found in this TikTok photo post");
+        throw userError("This TikTok photo post has no audio track.");
       }
       const sizeInMB = fs.statSync(filePath).size / (1024 * 1024);
       const safeTitle = sanitizeFileName(preferredTitle || fallbackTitle || "audio");
@@ -1973,7 +1973,7 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
         const pinMeta = await resolvePinterestMedia(resolved.canonicalUrl).catch(() => null);
         if (pinMeta && (pinMeta.kind === "image" || pinMeta.kind === "carousel")) {
           throw userError(
-            "This Pinterest Pin is an image and has no audio track. Use .c, .csc, or reply 1 to download the image.",
+            "This Pinterest Pin is an image and has no audio track. Use `.c`, `.csc`, or reply `1` to get it.",
           );
         }
       }
@@ -1989,7 +1989,7 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
       (f) => !f.endsWith(".part") && !f.endsWith(".ytdl"),
     );
     if (files.length === 0) {
-      throw userError("No audio file produced (media may exceed 500 MB or be unavailable)");
+      throw userError("Could not download audio. It may be unavailable or over 500 MB.");
     }
 
     const rawFilePath = path.join(jobDir, files[0]);
@@ -2036,7 +2036,7 @@ async function downloadSafeBinary(
       const location = res.headers.get("location");
       res.body?.cancel?.().catch(() => {});
       if (!location || hop === CAROUSEL_MAX_REDIRECTS) {
-        throw userError("Too many or invalid redirects while fetching carousel asset");
+        throw userError("Too many or invalid redirects while fetching slides.");
       }
       currentUrl = new URL(location, parsed).toString();
       continue;
@@ -2052,7 +2052,7 @@ async function downloadSafeBinary(
   const contentLength = Number(res.headers.get("content-length") || 0);
   if (contentLength > maxBytes) {
     res.body?.cancel?.().catch(() => {});
-    throw userError("Carousel asset exceeds maximum allowed size");
+    throw userError("A slide or audio track in this post is over the size limit.");
   }
 
   const writer = fs.createWriteStream(destPath);
@@ -2061,7 +2061,7 @@ async function downloadSafeBinary(
     for await (const chunk of res.body) {
       totalBytes += chunk.byteLength;
       if (totalBytes > maxBytes) {
-        throw userError("Carousel asset exceeds maximum allowed size");
+        throw userError("A slide or audio track in this post is over the size limit.");
       }
       if (!writer.write(chunk)) {
         await new Promise((resolve, reject) => {
@@ -2533,7 +2533,7 @@ export async function downloadVideo(url, preResolvedMeta = null) {
 
     const carousel = await resolveCarouselPost(resolved.canonicalUrl, jobDir);
     if (!carousel) {
-      throw userError("Could not extract slides from photo carousel post");
+      throw userError("Could not extract slides from this photo post.");
     }
     return { ...carousel, cleanup };
   });
@@ -2547,7 +2547,7 @@ export async function downloadVideo(url, preResolvedMeta = null) {
 export async function optimizeAndSplitForStatus(rawFilePath, jobDir) {
   const { video } = await probeCodecs(rawFilePath);
   if (!video) {
-    throw userError("No video stream found in URL");
+    throw userError("No video found at that link.");
   }
 
   const optimizedFilePath = path.join(jobDir, "status_opt.mp4");
@@ -2675,7 +2675,7 @@ export async function downloadAndOptimizeForStatus(url) {
 
     const carousel = await resolveCarouselPost(resolved.canonicalUrl, jobDir);
     if (!carousel) {
-      throw userError("Could not extract slides from photo carousel post");
+      throw userError("Could not extract slides from this photo post.");
     }
     const slideList = carousel.slides || (carousel.filePath ? [carousel.filePath] : []);
     const parts = await buildCarouselStatusVideo(slideList, carousel.audioPath || null, jobDir);
@@ -2732,14 +2732,14 @@ export async function downloadClipForSoundSticker(
           if (rewritten) filePath = rewritten.filePath;
         }
         if (!filePath) {
-          throw userError("No audio track found in this TikTok photo post");
+          throw userError("This TikTok photo post has no audio track.");
         }
         return { filePath, cleanup };
       }
 
       const carousel = await resolveCarouselPost(resolved.canonicalUrl, jobDir);
       if (!carousel) {
-        throw userError("Could not extract slides from photo carousel post");
+        throw userError("Could not extract slides from this photo post.");
       }
       return { ...carousel, cleanup };
     }
@@ -2851,7 +2851,7 @@ export async function downloadClipForSoundSticker(
       (f) => f.startsWith("clip.") && !f.endsWith(".part") && !f.endsWith(".ytdl"),
     );
     if (files.length === 0) {
-      throw userError("No media produced (file may exceed size limit or be unavailable)");
+      throw userError("Could not download media. It may be unavailable or over the size limit.");
     }
 
     const clipPath = path.join(jobDir, files[0]);
@@ -2872,7 +2872,7 @@ export async function downloadClipForSoundSticker(
             return { ...carousel, cleanup };
           }
         }
-        throw userError("No video stream found in URL");
+        throw userError("No video found at that link.");
       }
     }
 

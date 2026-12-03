@@ -54,39 +54,37 @@ const SOUND_STICKER_TTL_MS = 120_000; // 2-minute TTL for .cscs 2-step pairing p
 const HELP_COOLDOWN_MS = 10_000; // 10-second per-chat cooldown for .chelp / .menu
 const MAX_SENT_IDS = 200;
 const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl"]);
-const C_USAGE = "Usage: Send .c <url> to download an HD video.";
+const C_USAGE = "Usage: `.c <url>` to download an HD video or carousel.";
 const CS_USAGE =
-  "Usage: Send .cs <url> to download a Status HD video (auto-splits >60s).";
+  "Usage: `.cs <url>` to download a Status-ready HD video (auto-splits over 60s).";
 const STICKER_USAGE =
-  'Usage: Reply to an image/GIF with .csc, send an image with caption .csc, or send .csc <image-url> (add "crop" for square crop).';
+  "Usage: Reply to or caption an image/GIF with `.csc`, or send `.csc <url>`. Add `crop` for a square crop.";
 const SOUND_STICKER_USAGE =
-  'Usage: Send/reply to a video with .cscs, send .cscs <video-url>, reply to an audio with a captioned image (.cscs), or reply to an image/sticker/audio with .cscs for a 2-step prompt (add "crop" for square crop).';
+  "Usage: Reply to or caption a video with `.cscs`, or send `.cscs <url>`. For image + audio, reply to either with `.cscs` (add `crop` for square).";
 const STICKER_TO_MEDIA_USAGE =
-  "Usage: Reply to a sticker with .cimg (to PNG), .cvid (to MP4 video), or .cgif (to looping GIF).";
+  "Usage: Reply to a sticker with `.cimg` (PNG), `.cvid` (MP4), or `.cgif` (GIF).";
 const CDL_USAGE =
-  "Usage: Send .cdl <url> (for interactive MP4/MP3 menu) or .cdl mp4 <url> / .cdl mp3 <url>.";
+  "Usage: `.cdl <url>` for the format menu, or `.cdl mp4 <url>` / `.cdl mp3 <url>`.";
 const PDF_USAGE =
-  'Usage: Reply to a PDF with .cpng, send a PDF with caption .cpng, or send .cpng <pdf-url> (optional: page range like "1-5", or "img" for inline image).';
-const HELP_TEXT = `🤖 *CITAMO BOT — COMMANDS*
+  "Usage: Reply to or caption a PDF with `.cpng`, or send `.cpng <url>`. Optional: page range (`1-5`) or `img`.";
+const HELP_TEXT = `*Citamo Bot commands*
 
-🎬 *Video, Audio & Carousels*
-• \`.c <url>\` — HD video or photo carousel
-• \`.cs <url>\` — Status HD (auto-splits >60s & builds slideshow video from photo posts)
-• \`.cdl <url>\` — Choose MP4 or MP3 menu
-• \`.cdl mp4/mp3 <url>\` — Direct MP4 or MP3
+*Video & audio*
+\`.c <url>\`: HD video or photo carousel
+\`.cs <url>\`: Status HD video (auto-splits over 60s)
+\`.cdl <url>\`: Pick MP4 or MP3
+\`.cdl mp4 <url>\` / \`.cdl mp3 <url>\`: Direct download
 
-🖼️ *Stickers* _(reply, caption, or URL)_
-• \`.csc [url]\` — Full-frame sticker
-• \`.csc crop [url]\` — Square-cropped sticker
-• \`.cscs [url]\` — Sticker with sound _(video, URL, or image + audio)_
-• \`.cscs crop [url]\` — Square-cropped sticker with sound
-• \`.cimg\` — Sticker to PNG image _(reply)_
-• \`.cvid / .cgif\` — Animated sticker to MP4/GIF _(reply)_
+*Stickers* _(reply, caption, or URL)_
+\`.csc [crop] [url]\`: Static or animated sticker
+\`.cscs [crop] [url]\`: Sticker with sound
+\`.cimg\`: Sticker to PNG _(reply)_
+\`.cvid\` / \`.cgif\`: Animated sticker to MP4 or GIF _(reply)_
 
-📄 *PDF Tools* _(reply, caption, or URL)_
-• \`.cpng [pages] [img] [url]\` — PDF to high-quality PNG
+*PDF* _(reply, caption, or URL)_
+\`.cpng [pages] [img] [url]\`: PDF to PNG
 
-💡 *Supports:* YouTube, TikTok, IG, FB, X, Reddit, SoundCloud & more.`;
+Sites: YouTube, TikTok, Instagram, Facebook, X, Reddit, Pinterest, SoundCloud.`;
 
 const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || "warn" });
 
@@ -197,14 +195,14 @@ function safeLogUrl(rawUrl) {
 
 function formatUserError(err, prefix, fallback) {
   return err?.isUserSafe && err.message
-    ? `❌ ${prefix}: ${err.message.slice(0, 200)}`
-    : `❌ ${fallback}`;
+    ? `${prefix}: ${err.message.slice(0, 200)}`
+    : fallback;
 }
 
 async function withJobSlot(fn) {
   if (activeJobs >= MAX_CONCURRENT_JOBS) {
     if (waitQueue.length >= MAX_QUEUED_JOBS) {
-      throw userError("Bot is busy right now. Please try again in a moment.");
+      throw userError("Bot is busy. Try again in a moment.");
     }
     await new Promise((resolve) => waitQueue.push(resolve));
   }
@@ -233,7 +231,7 @@ async function downloadMediaCapped(targetMsg, maxBytes, limitMsg) {
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
       timedOut = true;
-      const timeoutErr = userError("Media download timed out.");
+      const timeoutErr = userError("Media download timed out. Resend the file and try again.");
       stream?.destroy(timeoutErr);
       reject(timeoutErr);
     }, MEDIA_DOWNLOAD_TIMEOUT_MS);
@@ -252,14 +250,14 @@ async function downloadMediaCapped(targetMsg, maxBytes, limitMsg) {
     ]);
     if (timedOut) {
       stream?.destroy();
-      throw userError("Media download timed out.");
+      throw userError("Media download timed out. Resend the file and try again.");
     }
 
     const chunks = [];
     let totalBytes = 0;
     for await (const chunk of stream) {
       if (timedOut) {
-        throw userError("Media download timed out.");
+        throw userError("Media download timed out. Resend the file and try again.");
       }
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
@@ -273,7 +271,7 @@ async function downloadMediaCapped(targetMsg, maxBytes, limitMsg) {
   } catch (err) {
     stream?.destroy();
     if (timedOut) {
-      throw userError("Media download timed out.");
+      throw userError("Media download timed out. Resend the file and try again.");
     }
     throw err;
   } finally {
@@ -561,7 +559,7 @@ async function startSock() {
       if (pendingSoundStickers.has(menuKey)) {
         if (choice === "cancel" || choice === "batal") {
           clearPendingSoundSticker(menuKey);
-          sendSafe(remoteJid, { text: "❌ Sound sticker cancelled." }, { quoted: msg }).catch(() => {});
+          sendSafe(remoteJid, { text: "Sound sticker cancelled." }, { quoted: msg }).catch(() => {});
           continue;
         }
         if (!trimmed.startsWith(".")) {
@@ -643,7 +641,7 @@ async function startSock() {
           if (shouldWarn) {
             sendSafe(
               remoteJid,
-              { text: "⏳ Please wait a few seconds before sending another request." },
+              { text: "Wait a few seconds before sending another request." },
               { quoted: msg },
             ).catch(() => {});
           }
@@ -728,15 +726,15 @@ async function handleCdlMenu(msg, menuKey, url) {
     }
 
     const durationText = formatDuration(info.duration);
-    const opt1 = info.isCarousel ? "*img*" : "*mp4*";
-    const opt1Label = info.isCarousel ? "Photo + Audio" : "HD Video (MP4)";
+    const opt1 = info.isCarousel ? "img" : "mp4";
+    const opt1Label = info.isCarousel ? "Photos and audio" : "HD video (MP4)";
 
     const menuText =
-      `🎬 *${info.title}*${durationText}\n\n` +
+      `*${info.title}*${durationText}\n\n` +
       `Reply with:\n` +
-      `*1* or ${opt1} — ${opt1Label}\n` +
-      `*2* or *mp3* — Audio Only (MP3)\n\n` +
-      `_(Expires in 2 minutes)_`;
+      `\`1\` or \`${opt1}\`: ${opt1Label}\n` +
+      `\`2\` or \`mp3\`: Audio only (MP3)\n\n` +
+      `_Expires in 2 minutes._`;
 
     const sentMsg = await sendSafe(jid, { text: menuText }, { quoted: msg });
     setPendingCdlMenu(menuKey, {
@@ -750,7 +748,7 @@ async function handleCdlMenu(msg, menuKey, url) {
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: formatUserError(err, "Download failed", "Download failed. Please try again or check the link.") },
+      { text: formatUserError(err, "Download failed", "Download failed. Check the link and try again.") },
       { quoted: msg },
     ).catch(() => {});
   }
@@ -774,12 +772,12 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "", preResol
             const slidePath = media.slides[i];
             const extraNote =
               i === 0 && media.totalAvailSlides > media.slides.length
-                ? ` (Showing first ${media.slides.length} of ${media.totalAvailSlides} slides)`
+                ? ` (first ${media.slides.length} of ${media.totalAvailSlides})`
                 : "";
             const caption =
               media.slides.length === 1 && !extraNote
-                ? "📸 Photo"
-                : `📸 Slide ${i + 1}/${media.slides.length}${extraNote}`;
+                ? "Photo"
+                : `Slide ${i + 1}/${media.slides.length}${extraNote}`;
             await sendSafe(
               jid,
               { image: { url: slidePath }, caption },
@@ -815,7 +813,7 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "", preResol
                   document: { url: filePath },
                   mimetype: "video/mp4",
                   fileName: "video_hd.mp4",
-                  caption: "✅ HD Video (Sent as document to preserve original quality)",
+                  caption: "HD video (sent as document over 50 MB).",
                 };
           await sendSafe(jid, payload, { quoted: msg });
         }
@@ -836,7 +834,7 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "", preResol
                 document: { url: filePath },
                 mimetype: "audio/mpeg",
                 fileName,
-                caption: "🎵 High-Quality MP3 (Sent as document due to size > 50MB)",
+                caption: "MP3 audio (sent as document over 50 MB).",
               };
         await sendSafe(jid, payload, { quoted: msg });
       }
@@ -848,7 +846,7 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "", preResol
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: formatUserError(err, "Download failed", "Download failed. Please try again or check the link.") },
+      { text: formatUserError(err, "Download failed", "Download failed. Check the link and try again.") },
       { quoted: msg },
     ).catch(() => {});
   } finally {
@@ -902,7 +900,7 @@ async function handleStickerCommand(msg, content, { crop, url }) {
   await react("⏳");
   try {
     if (mediaInfo?.fileLength > MAX_STICKER_BYTES) {
-      throw userError("Media exceeds 15 MB limit for sticker creation");
+      throw userError("Media is over the 15 MB sticker limit.");
     }
 
     await withJobSlot(async () => {
@@ -911,7 +909,7 @@ async function handleStickerCommand(msg, content, { crop, url }) {
         const mediaBuffer = await downloadMediaCapped(
           targetMsg,
           MAX_STICKER_BYTES,
-          "Media exceeds 15 MB limit for sticker creation",
+          "Media is over the 15 MB sticker limit.",
         );
         stickerBuffer = await createSticker({
           buffer: mediaBuffer,
@@ -935,7 +933,7 @@ async function handleStickerCommand(msg, content, { crop, url }) {
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: formatUserError(err, "Sticker failed", "Sticker creation failed. Please try again with another image or link.") },
+      { text: formatUserError(err, "Sticker failed", "Sticker failed. Try a different image or link.") },
       { quoted: msg },
     ).catch(() => {});
   }
@@ -984,7 +982,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
 
   async function promptForAudio(visualTargetMsg, visualInfo, prefixText = "") {
     if (visualInfo.fileLength > MAX_STICKER_BYTES) {
-      throw userError("Media exceeds 15 MB limit for sticker creation");
+      throw userError("Media is over the 15 MB sticker limit.");
     }
     setPendingSoundSticker(menuKey, {
       awaiting: "audio",
@@ -996,7 +994,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
     await sendSafe(
       jid,
       {
-        text: `${prefixText}🔊 Send a voice note, audio file, or video with sound to attach to this sticker.\n_(Type *cancel* to abort — expires in 2 minutes)_`,
+        text: `${prefixText}Send a voice note, audio file, or video with sound.\n_Reply \`cancel\` to stop. Expires in 2 minutes._`,
       },
       { quoted: msg },
     );
@@ -1004,7 +1002,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
 
   async function promptForVisual(audioTargetMsg, audioInfo) {
     if (audioInfo.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
-      throw userError("Audio exceeds 15 MB limit for sound sticker creation");
+      throw userError("Audio is over the 15 MB sound sticker limit.");
     }
     setPendingSoundSticker(menuKey, {
       awaiting: "visual",
@@ -1016,7 +1014,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
     await sendSafe(
       jid,
       {
-        text: "🖼️ Send an image, GIF, video, or sticker to pair with this sound.\n_(Type *cancel* to abort — expires in 2 minutes)_",
+        text: "Send an image, GIF, video, or sticker to pair with this audio.\n_Reply `cancel` to stop. Expires in 2 minutes._",
       },
       { quoted: msg },
     );
@@ -1026,16 +1024,16 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
     // 1. Direct visual + Quoted audio (e.g. reply to voice note with captioned image `.cscs`)
     if (directVisual && quotedAudio) {
       if (directVisual.fileLength > MAX_STICKER_BYTES) {
-        throw userError("Media exceeds 15 MB limit for sticker creation");
+        throw userError("Media is over the 15 MB sticker limit.");
       }
       if (quotedAudio.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
-        throw userError("Audio exceeds 15 MB limit for sound sticker creation");
+        throw userError("Audio is over the 15 MB sound sticker limit.");
       }
       await react("⏳");
       await withJobSlot(async () => {
         const [visualBuffer, audioBuffer] = await Promise.all([
-          downloadMediaCapped(directTargetMsg, MAX_STICKER_BYTES, "Media exceeds 15 MB limit for sticker creation"),
-          downloadMediaCapped(quotedTargetMsg, MAX_SOUND_STICKER_AUDIO_BYTES, "Audio exceeds 15 MB limit for sound sticker creation"),
+          downloadMediaCapped(directTargetMsg, MAX_STICKER_BYTES, "Media is over the 15 MB sticker limit."),
+          downloadMediaCapped(quotedTargetMsg, MAX_SOUND_STICKER_AUDIO_BYTES, "Audio is over the 15 MB sound sticker limit."),
         ]);
         const result = await createSoundSticker({
           visualBuffer,
@@ -1057,7 +1055,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
     // 2. Direct non-GIF video (extracts both animated sticker & sound)
     if (directVisual && content.videoMessage && !content.videoMessage.gifPlayback) {
       if (directVisual.fileLength > MAX_STICKER_BYTES) {
-        throw userError("Media exceeds 15 MB limit for sticker creation");
+        throw userError("Media is over the 15 MB sticker limit.");
       }
       await react("⏳");
       let noAudioFallback = false;
@@ -1065,7 +1063,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
         const videoBuffer = await downloadMediaCapped(
           directTargetMsg,
           MAX_STICKER_BYTES,
-          "Media exceeds 15 MB limit for sticker creation",
+          "Media is over the 15 MB sticker limit.",
         );
         try {
           const result = await createSoundSticker({
@@ -1089,7 +1087,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
       });
       if (noAudioFallback) {
         await react("🔊").catch(() => {});
-        await promptForAudio(directTargetMsg, directVisual, "🔇 This video has no audio track.\n\n");
+        await promptForAudio(directTargetMsg, directVisual, "This video has no audio.\n\n");
         return;
       }
       await react("✅");
@@ -1099,7 +1097,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
     // 3. Quoted non-GIF video (no URL provided)
     if (!directVisual && !url && quotedVisual && unwrappedQuoted?.videoMessage && !unwrappedQuoted.videoMessage.gifPlayback) {
       if (quotedVisual.fileLength > MAX_STICKER_BYTES) {
-        throw userError("Media exceeds 15 MB limit for sticker creation");
+        throw userError("Media is over the 15 MB sticker limit.");
       }
       await react("⏳");
       let noAudioFallback = false;
@@ -1107,7 +1105,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
         const videoBuffer = await downloadMediaCapped(
           quotedTargetMsg,
           MAX_STICKER_BYTES,
-          "Media exceeds 15 MB limit for sticker creation",
+          "Media is over the 15 MB sticker limit.",
         );
         try {
           const result = await createSoundSticker({
@@ -1131,7 +1129,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
       });
       if (noAudioFallback) {
         await react("🔊").catch(() => {});
-        await promptForAudio(quotedTargetMsg, quotedVisual, "🔇 This video has no audio track.\n\n");
+        await promptForAudio(quotedTargetMsg, quotedVisual, "This video has no audio.\n\n");
         return;
       }
       await react("✅");
@@ -1141,7 +1139,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
     // 4. URL + Quoted audio (e.g. reply `.cscs <image/video-url>` to voice note/audio)
     if (!directVisual && quotedAudio && url) {
       if (quotedAudio.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
-        throw userError("Audio exceeds 15 MB limit for sound sticker creation");
+        throw userError("Audio is over the 15 MB sound sticker limit.");
       }
       await react("⏳");
       let vidMedia;
@@ -1150,7 +1148,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
           const audioBuffer = await downloadMediaCapped(
             quotedTargetMsg,
             MAX_SOUND_STICKER_AUDIO_BYTES,
-            "Audio exceeds 15 MB limit for sound sticker creation",
+            "Audio is over the 15 MB sound sticker limit.",
           );
           let result;
           if (isDirectImageOrPinterestUrl(url)) {
@@ -1174,7 +1172,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
             });
             const srcVisual = vidMedia.filePath || vidMedia.slides?.[0];
             if (!srcVisual) {
-              throw userError("Could not extract visual media from link");
+              throw userError("Could not find an image or video at that link.");
             }
             result = await createSoundSticker({
               visualPath: srcVisual,
@@ -1199,14 +1197,14 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
     // 5. Quoted visual + URL audio (e.g. reply `.cscs <audio/video-url>` to an image/sticker)
     if (!directVisual && quotedVisual && url) {
       if (quotedVisual.fileLength > MAX_STICKER_BYTES) {
-        throw userError("Media exceeds 15 MB limit for sticker creation");
+        throw userError("Media is over the 15 MB sticker limit.");
       }
       await react("⏳");
       let audioMedia;
       try {
         await withJobSlot(async () => {
           const [visualBuffer, downloadedAudio] = await Promise.all([
-            downloadMediaCapped(quotedTargetMsg, MAX_STICKER_BYTES, "Media exceeds 15 MB limit for sticker creation"),
+            downloadMediaCapped(quotedTargetMsg, MAX_STICKER_BYTES, "Media is over the 15 MB sticker limit."),
             downloadClipForSoundSticker(url, { maxDurationSec: 12, audioOnly: true }),
           ]);
           audioMedia = downloadedAudio;
@@ -1243,7 +1241,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
           let result;
           if (vidMedia.kind === "carousel") {
             if (!vidMedia.slides?.length || !vidMedia.audioPath) {
-              throw userError("This post has no audio track to make a sound sticker.");
+              throw userError("This post has no audio for a sound sticker.");
             }
             result = await createSoundSticker({
               visualPath: vidMedia.slides[0],
@@ -1263,7 +1261,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
               });
             } catch (err) {
               if (err?.code === "NO_AUDIO") {
-                throw userError("This video has no audio track to make a sound sticker.");
+                throw userError("This video has no audio for a sound sticker.");
               }
               throw err;
             }
@@ -1307,7 +1305,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, { crop, url }) {
         text: formatUserError(
           err,
           "Sound sticker failed",
-          "Sound sticker creation failed. Please try again with another media or link.",
+          "Sound sticker failed. Try a different file or link.",
         ),
       },
       { quoted: msg },
@@ -1327,16 +1325,16 @@ async function handleSoundStickerPair(msg, entry, { targetMsg, mediaInfo }) {
   await react("⏳");
   try {
     if (visualInfo.fileLength > MAX_STICKER_BYTES) {
-      throw userError("Media exceeds 15 MB limit for sticker creation");
+      throw userError("Media is over the 15 MB sticker limit.");
     }
     if (audioInfo.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
-      throw userError("Audio exceeds 15 MB limit for sound sticker creation");
+      throw userError("Audio is over the 15 MB sound sticker limit.");
     }
 
     await withJobSlot(async () => {
       const [visualBuffer, audioBuffer] = await Promise.all([
-        downloadMediaCapped(visualTargetMsg, MAX_STICKER_BYTES, "Media exceeds 15 MB limit for sticker creation"),
-        downloadMediaCapped(audioTargetMsg, MAX_SOUND_STICKER_AUDIO_BYTES, "Audio exceeds 15 MB limit for sound sticker creation"),
+        downloadMediaCapped(visualTargetMsg, MAX_STICKER_BYTES, "Media is over the 15 MB sticker limit."),
+        downloadMediaCapped(audioTargetMsg, MAX_SOUND_STICKER_AUDIO_BYTES, "Audio is over the 15 MB sound sticker limit."),
       ]);
 
       let result;
@@ -1351,7 +1349,7 @@ async function handleSoundStickerPair(msg, entry, { targetMsg, mediaInfo }) {
         });
       } catch (err) {
         if (err?.code === "NO_AUDIO") {
-          throw userError("The video you sent has no audio track.");
+          throw userError("That video has no audio track.");
         }
         throw err;
       }
@@ -1372,7 +1370,7 @@ async function handleSoundStickerPair(msg, entry, { targetMsg, mediaInfo }) {
         text: formatUserError(
           err,
           "Sound sticker failed",
-          "Sound sticker creation failed. Please try again with another media or link.",
+          "Sound sticker failed. Try a different file or link.",
         ),
       },
       { quoted: msg },
@@ -1405,7 +1403,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
   let media;
   try {
     if (Number(stickerNode.fileLength || 0) > MAX_STICKER_CONVERT_BYTES) {
-      throw userError("Sticker exceeds 2 MB limit for conversion");
+      throw userError("Sticker is over the 2 MB conversion limit.");
     }
 
     const targetMsg = {
@@ -1421,7 +1419,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
       const stickerBuffer = await downloadMediaCapped(
         targetMsg,
         MAX_STICKER_CONVERT_BYTES,
-        "Sticker exceeds 2 MB limit for conversion",
+        "Sticker is over the 2 MB conversion limit.",
       );
 
       media = await convertStickerToMedia(stickerBuffer, targetFormat);
@@ -1429,7 +1427,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
       if (targetFormat === "img") {
         await sendSafe(
           jid,
-          { image: { url: media.filePath }, caption: "🖼️ Converted from sticker" },
+          { image: { url: media.filePath }, caption: "Sticker to PNG" },
           { quoted: msg },
         );
       } else if (targetFormat === "vid") {
@@ -1438,7 +1436,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
           {
             video: { url: media.filePath },
             mimetype: "video/mp4",
-            caption: "🎬 Converted from animated sticker",
+            caption: "Sticker to MP4",
           },
           { quoted: msg },
         );
@@ -1449,7 +1447,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
             video: { url: media.filePath },
             mimetype: "video/mp4",
             gifPlayback: true,
-            caption: "👾 Converted to GIF",
+            caption: "Sticker to GIF",
           },
           { quoted: msg },
         );
@@ -1462,7 +1460,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: formatUserError(err, "Conversion failed", "Conversion failed. Please try again.") },
+      { text: formatUserError(err, "Conversion failed", "Conversion failed. Try again.") },
       { quoted: msg },
     ).catch(() => {});
   } finally {
@@ -1484,8 +1482,8 @@ async function handleStatusCommand(msg, url) {
       for (const part of media.parts) {
         const caption =
           part.totalParts === 1
-            ? "✅ Status HD (Original FPS • Optimized Bitrate)"
-            : `✅ Status HD — Part ${part.partNumber}/${part.totalParts}`;
+            ? "Status HD"
+            : `Status HD, part ${part.partNumber}/${part.totalParts}`;
 
         await sendSafe(
           jid,
@@ -1505,7 +1503,7 @@ async function handleStatusCommand(msg, url) {
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: formatUserError(err, "Download failed", "Download failed. Please try again or check the link.") },
+      { text: formatUserError(err, "Download failed", "Download failed. Check the link and try again.") },
       { quoted: msg },
     ).catch(() => {});
   } finally {
@@ -1525,7 +1523,7 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: formatUserError(err, "PDF conversion failed", "PDF conversion failed. Please try again.") },
+      { text: formatUserError(err, "PDF conversion failed", "PDF conversion failed. Try again.") },
       { quoted: msg },
     ).catch(() => {});
     return;
@@ -1575,7 +1573,7 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
         text: formatUserError(
           userError("Only PDF files are supported."),
           "PDF conversion failed",
-          "PDF conversion failed. Please try again.",
+          "PDF conversion failed. Try again.",
         ),
       },
       { quoted: msg },
@@ -1589,7 +1587,7 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
   let result;
   try {
     if (useDocumentMsg && docInfo.fileLength > MAX_PDF_BYTES) {
-      throw userError("PDF exceeds 20 MB limit.");
+      throw userError("PDF is over the 20 MB limit.");
     }
 
     await withJobSlot(async () => {
@@ -1597,7 +1595,7 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
         const pdfBuffer = await downloadMediaCapped(
           useDocumentMsg,
           MAX_PDF_BYTES,
-          "PDF exceeds 20 MB limit.",
+          "PDF is over the 20 MB limit.",
         );
         result = await convertPdfToPngs({
           buffer: pdfBuffer,
@@ -1617,10 +1615,10 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
 
       for (let i = 0; i < result.pages.length; i++) {
         const page = result.pages[i];
-        let caption = `📄 Page ${page.pageNumber}/${result.totalPages}`;
+        let caption = `Page ${page.pageNumber}/${result.totalPages}`;
         if (i === 0 && result.truncated) {
           const nextEnd = Math.min(result.totalPages, result.endPage + 10);
-          caption = `📄 Page ${page.pageNumber}/${result.totalPages} (Showing first ${result.pages.length} of ${result.totalPages} pages — use .cpng ${result.endPage + 1}-${nextEnd} for more)`;
+          caption = `Page ${page.pageNumber}/${result.totalPages} (first ${result.pages.length} of ${result.totalPages}; send \`.cpng ${result.endPage + 1}-${nextEnd}\` for more)`;
         }
 
         const payload = parsed.asImage
@@ -1645,7 +1643,7 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
     await react("❌").catch(() => {});
     await sendSafe(
       jid,
-      { text: formatUserError(err, "PDF conversion failed", "PDF conversion failed. Please try again.") },
+      { text: formatUserError(err, "PDF conversion failed", "PDF conversion failed. Try again.") },
       { quoted: msg },
     ).catch(() => {});
   } finally {

@@ -9,3 +9,4 @@ temp/
 cookies.txt
 *.cookies
 .agents/
+anti-slop/

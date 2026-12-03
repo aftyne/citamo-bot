@@ -52,7 +52,7 @@ export function assertValidWhatsAppMediaTarget(targetMsg) {
     msg?.documentMessage;
 
   if (!media || (!media.url && !media.directPath)) {
-    throw userError('Invalid or untrusted WhatsApp media reference.');
+    throw userError('Invalid or untrusted WhatsApp media link.');
   }
 
   if (media.url) {
@@ -60,7 +60,7 @@ export function assertValidWhatsAppMediaTarget(targetMsg) {
     try {
       parsed = new URL(media.url);
     } catch {
-      throw userError('Invalid or untrusted WhatsApp media reference.');
+      throw userError('Invalid or untrusted WhatsApp media link.');
     }
     if (
       parsed.protocol !== 'https:' ||
@@ -69,7 +69,7 @@ export function assertValidWhatsAppMediaTarget(targetMsg) {
       (parsed.port && parsed.port !== '443') ||
       !WA_MEDIA_HOST_REGEX.test(parsed.hostname)
     ) {
-      throw userError('Invalid or untrusted WhatsApp media reference.');
+      throw userError('Invalid or untrusted WhatsApp media link.');
     }
   }
 
@@ -80,7 +80,7 @@ export function assertValidWhatsAppMediaTarget(targetMsg) {
       media.directPath.includes('..') ||
       /[\x00-\x1f\x7f]/.test(media.directPath)
     ) {
-      throw userError('Invalid or untrusted WhatsApp media reference.');
+      throw userError('Invalid or untrusted WhatsApp media link.');
     }
   }
 
@@ -289,7 +289,7 @@ async function probeStickerMedia(filePath, mimeHint = '', { skipHeaderCheck = fa
   const formatName = String(parsed.format?.format_name || '').toLowerCase();
   const formatTokens = formatName.split(',').map((t) => t.trim()).filter(Boolean);
   if (formatTokens.some((t) => UNSAFE_FFMPEG_FORMATS.has(t))) {
-    throw userError('Unsupported or unsafe media file format.');
+    throw userError('Unsupported or unsafe media file.');
   }
 
   const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
@@ -304,7 +304,7 @@ async function probeStickerMedia(filePath, mimeHint = '', { skipHeaderCheck = fa
     height > MAX_STICKER_INPUT_EDGE ||
     width * height > MAX_STICKER_INPUT_PIXELS
   ) {
-    throw userError('Media dimensions exceed the 8192px / 32 MP safety cap.');
+    throw userError('Image is too large (max 8192px or 32 MP).');
   }
 
   const audioStream = streams.find((s) => s.codec_type === 'audio');
@@ -344,7 +344,7 @@ export async function fetchImageFromUrl(
       try {
         const srcVid = vidMedia.filePath || vidMedia.slides?.[0];
         if (!srcVid) {
-          throw userError('Could not extract video stream from Pinterest Pin');
+          throw userError('Could not extract video from that Pinterest Pin.');
         }
         const inputPath = path.join(jobDir, `source${path.extname(srcVid) || '.mp4'}`);
         await fs.promises.copyFile(srcVid, inputPath);
@@ -379,7 +379,7 @@ export async function fetchImageFromUrl(
       const location = res.headers.get('location');
       res.body?.cancel?.().catch(() => {});
       if (!location || hop === MAX_REDIRECTS) {
-        throw userError('Too many or invalid redirects');
+        throw userError('Too many or invalid redirects.');
       }
       currentUrl = new URL(location, parsed).toString();
       continue;
@@ -404,7 +404,7 @@ export async function fetchImageFromUrl(
       const bareHost = parsed.hostname.replace(/^www\./i, '').replace(/\.+$/, '').toLowerCase();
       if (VIDEO_PLATFORM_HOSTS.some((h) => bareHost === h || bareHost.endsWith(`.${h}`))) {
         throw userError(
-          'This link is a video page, not a direct image. Use .cscs <url> to make a sticker with sound, or send/reply to an image/video directly.',
+          'That link is a video page, not an image. Use `.cscs <url>` for a sound sticker, or send the media directly.',
         );
       }
       const pageMeta = await resolvePinterestMedia(currentUrl);
@@ -413,7 +413,7 @@ export async function fetchImageFromUrl(
         try {
           const srcVid = vidMedia.filePath || vidMedia.slides?.[0];
           if (!srcVid) {
-            throw userError('Could not extract video stream from page');
+            throw userError('Could not extract video from that page.');
           }
           const inputPath = path.join(jobDir, `source${path.extname(srcVid) || '.mp4'}`);
           await fs.promises.copyFile(srcVid, inputPath);
@@ -430,17 +430,17 @@ export async function fetchImageFromUrl(
         });
       }
     }
-    throw userError('URL does not point to a supported image (JPEG, PNG, WebP, or GIF)');
+    throw userError('Link is not a supported image (JPEG, PNG, WebP, or GIF).');
   }
 
   const contentLength = Number(res.headers.get('content-length') || 0);
   if (contentLength > MAX_FETCH_BYTES) {
     res.body?.cancel?.().catch(() => {});
-    throw userError('Image exceeds the 15 MB size limit');
+    throw userError('Image is over the 15 MB limit.');
   }
 
   if (!res.body) {
-    throw userError('Empty response body from image URL');
+    throw userError('Image link returned an empty file.');
   }
 
   const finalExt = extFromMime || (urlExt === '.jpeg' ? '.jpg' : urlExt) || '.img';
@@ -452,7 +452,7 @@ export async function fetchImageFromUrl(
     for await (const chunk of res.body) {
       totalBytes += chunk.byteLength;
       if (totalBytes > MAX_FETCH_BYTES) {
-        throw userError('Image exceeds the 15 MB size limit');
+        throw userError('Image is over the 15 MB limit.');
       }
       if (!writer.write(chunk)) {
         await new Promise((resolve, reject) => {
@@ -663,7 +663,7 @@ export async function createSticker({
       const probe = await probeStickerMedia(inputPath, fetched.contentType);
       animated = fetched.isAnimated || probe.isAnimated;
     } else {
-      throw userError('No media buffer or image URL provided');
+      throw userError('Send an image, GIF, or image link.');
     }
 
     const outputPath = path.join(jobDir, 'sticker.webp');
@@ -673,7 +673,7 @@ export async function createSticker({
     const finalBuffer = await addStickerExif(rawWebp, { packName, author });
     const maxBytes = (animated ? 500 : 100) * 1024;
     if (finalBuffer.length > maxBytes) {
-      throw userError('Sticker is too complex to fit under WhatsApp size limit');
+      throw userError('Sticker is too large for WhatsApp (max 100 KB static, 500 KB animated). Try a shorter clip.');
     }
     return finalBuffer;
   } finally {
@@ -690,10 +690,10 @@ export async function createSticker({
  */
 export async function convertStickerToMedia(stickerBuffer, targetFormat) {
   if (!Buffer.isBuffer(stickerBuffer) || stickerBuffer.length === 0) {
-    throw userError('Empty or invalid sticker buffer');
+    throw userError('Could not read that sticker.');
   }
   if (stickerBuffer.length > MAX_STICKER_CONVERT_BYTES) {
-    throw userError('Sticker exceeds the 2 MB conversion size limit');
+    throw userError('Sticker is over the 2 MB conversion limit.');
   }
   if (targetFormat !== 'img' && targetFormat !== 'vid' && targetFormat !== 'gif') {
     throw userError(`Unsupported target format: ${targetFormat}`);
@@ -709,7 +709,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     await img.load(stickerBuffer);
 
     if (img.width > 2048 || img.height > 2048) {
-      throw userError('Sticker dimensions exceed 2048x2048 safety cap');
+      throw userError('Sticker is too large (max 2048x2048).');
     }
 
     if (targetFormat === 'img') {
@@ -743,7 +743,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     }
 
     if (!img.hasAnim || !img.anim?.frames?.length) {
-      throw userError('This is a static sticker. Use .cimg to convert it to an image.');
+      throw userError('Static sticker. Use `.cimg` to save it as a PNG.');
     }
 
     const rawFrames = img.anim.frames.slice(0, MAX_ANIMATED_FRAMES);
@@ -754,7 +754,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
       if (cycleDuration >= MAX_OUTPUT_DURATION_SEC && extracted.length > 0) break;
       const frame = rawFrames[i];
       if (Number(frame.width || 0) > 2048 || Number(frame.height || 0) > 2048) {
-        throw userError('Sticker dimensions exceed 2048x2048 safety cap');
+        throw userError('Sticker is too large (max 2048x2048).');
       }
       const delayMs = Math.min(1000, Math.max(20, Number(frame.delay) || 66));
       const delaySec = Number((delayMs / 1000).toFixed(3));
@@ -766,7 +766,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     }
 
     if (extracted.length === 0) {
-      throw userError('Failed to extract frames from animated sticker');
+      throw userError('Could not read frames from that animated sticker.');
     }
 
     const loops =
@@ -878,7 +878,7 @@ export async function probeAudioStream(filePath, { skipHeaderCheck = false } = {
       .map((t) => t.trim())
       .filter(Boolean);
     if (formatTokens.some((t) => UNSAFE_FFMPEG_FORMATS.has(t))) {
-      throw userError('Unsupported or unsafe media file format.');
+      throw userError('Unsupported or unsafe media file.');
     }
     const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
     const audioStream = streams.find((s) => s.codec_type === 'audio');
@@ -920,7 +920,7 @@ export async function convertToSoundStickerAudio(
   if (!skipProbe) {
     const probe = await probeAudioStream(inputPath);
     if (!probe.hasAudio) {
-      const err = userError('Media has no audio track');
+      const err = userError('This media has no audio track.');
       err.code = 'NO_AUDIO';
       throw err;
     }
@@ -978,7 +978,7 @@ export async function convertToSoundStickerAudio(
     }
   }
 
-  throw userError('Audio is too large to fit under WhatsApp sound sticker limit');
+  throw userError('Audio is too large for a sound sticker. Try a shorter clip.');
 }
 
 /**
@@ -1026,7 +1026,7 @@ export async function createSoundSticker({
       if (fetched.contentType) resolvedVisualMime = fetched.contentType;
       if (fetched.isAnimated) animated = true;
     } else {
-      throw userError('No visual media provided for sound sticker');
+      throw userError('Send an image, GIF, or video for the sticker.');
     }
 
     let resolvedAudioPath;
@@ -1043,7 +1043,7 @@ export async function createSoundSticker({
       resolvedAudioPath = path.join(jobDir, `audio${safeAudioExt}`);
       await fs.promises.writeFile(resolvedAudioPath, audioBuffer);
     } else {
-      throw userError('No audio source provided for sound sticker');
+      throw userError('Send a voice note, audio file, or video with sound.');
     }
 
     // Reject dangerous playlist/concat headers on BOTH inputs before running ffprobe
@@ -1071,14 +1071,14 @@ export async function createSoundSticker({
       );
       const maxBytes = (animated ? 500 : 100) * 1024;
       if (finalWebpBuffer.length > maxBytes) {
-        throw userError('Sticker is too complex to fit under WhatsApp size limit');
+        throw userError('Sticker is too large for WhatsApp (max 100 KB static, 500 KB animated). Try a shorter clip.');
       }
       return { finalWebpBuffer, animDurationSec };
     };
 
     if (sameVideoSource) {
       if (!visualProbe.hasAudio) {
-        const err = userError('Media has no audio track');
+        const err = userError('This media has no audio track.');
         err.code = 'NO_AUDIO';
         throw err;
       }
@@ -1109,7 +1109,7 @@ export async function createSoundSticker({
     // Separate visual + audio: fail fast on silent audio, then encode WebP & Opus in parallel
     const audioProbe = await probeAudioStream(resolvedAudioPath, { skipHeaderCheck: true });
     if (!audioProbe.hasAudio) {
-      const err = userError('Media has no audio track');
+      const err = userError('This media has no audio track.');
       err.code = 'NO_AUDIO';
       throw err;
     }

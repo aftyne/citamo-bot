@@ -38,10 +38,10 @@ export function parsePdfArgs(tokens = []) {
       const start = Number(parts[0]);
       const end = parts.length === 2 ? Number(parts[1]) : start;
       if (start < 1 || end < start) {
-        throw userError('Invalid page range. Use a page number or range like "2" or "1-5".');
+        throw userError('Invalid page range. Use a page number or range like `2` or `1-5`.');
       }
       if (end - start + 1 > MAX_PDF_PAGES) {
-        throw userError(`Maximum ${MAX_PDF_PAGES} pages per request (e.g., .cpng 1-${MAX_PDF_PAGES}).`);
+        throw userError(`Maximum ${MAX_PDF_PAGES} pages per request (for example \`.cpng 1-${MAX_PDF_PAGES}\`).`);
       }
       pageRange = { start, end };
     }
@@ -137,7 +137,7 @@ export async function fetchPdfFromUrl(url, jobDir, { allowLoopbackForTests = fal
       const location = res.headers.get("location");
       res.body?.cancel?.().catch(() => {});
       if (!location || hop === MAX_REDIRECTS) {
-        throw userError("Too many or invalid redirects");
+        throw userError("Too many or invalid redirects.");
       }
       currentUrl = new URL(location, parsed).toString();
       continue;
@@ -148,14 +148,14 @@ export async function fetchPdfFromUrl(url, jobDir, { allowLoopbackForTests = fal
   if (!res.ok) {
     res.body?.cancel?.().catch(() => {});
     if (res.status === 404) throw userError("PDF link not found (404).");
-    if (res.status === 403) throw userError("PDF link denied access.");
+    if (res.status === 403) throw userError("PDF link returned access denied.");
     throw new Error(`Failed to fetch PDF URL (HTTP ${res.status})`);
   }
 
   const contentLength = Number(res.headers.get("content-length") || 0);
   if (contentLength > MAX_PDF_BYTES) {
     res.body?.cancel?.().catch(() => {});
-    throw userError("PDF exceeds 20 MB limit.");
+    throw userError("PDF is over the 20 MB limit.");
   }
 
   const inputPath = path.join(jobDir, "input.pdf");
@@ -167,7 +167,7 @@ export async function fetchPdfFromUrl(url, jobDir, { allowLoopbackForTests = fal
     for await (const chunk of res.body) {
       totalBytes += chunk.length;
       if (totalBytes > MAX_PDF_BYTES) {
-        throw userError("PDF exceeds 20 MB limit.");
+        throw userError("PDF is over the 20 MB limit.");
       }
       if (!writer.write(chunk)) {
         await new Promise((resolve, reject) => {
@@ -205,10 +205,10 @@ async function runPoppler(cmd, args, timeoutMs) {
   } catch (err) {
     const raw = err?.rawStderr || "";
     if (/Incorrect password/i.test(raw)) {
-      throw userError("PDF is password-protected and cannot be converted.");
+      throw userError("This PDF is password-protected.");
     }
     if (/Syntax Error|May not be a PDF|Couldn't open/i.test(raw)) {
-      throw userError("PDF file is corrupted or unsupported.");
+      throw userError("Could not read this PDF.");
     }
     throw err;
   }
@@ -235,7 +235,7 @@ export async function convertPdfToPngs({
 
     if (buffer) {
       if (buffer.length > MAX_PDF_BYTES) {
-        throw userError("PDF exceeds 20 MB limit.");
+        throw userError("PDF is over the 20 MB limit.");
       }
       inputPath = path.join(jobDir, "input.pdf");
       await fs.promises.writeFile(inputPath, buffer);

@@ -677,7 +677,7 @@ console.log('\n=== Test 8: Sticker-to-Media (.cimg, .cvid, .cgif) & Carousel Sta
     try {
       await convertStickerToMedia(staticWebp, 'vid');
     } catch (err) {
-      staticToVidRejected = /static sticker.*Use \.cimg/i.test(err.message);
+      staticToVidRejected = /static sticker.*Use `?\.cimg`?/i.test(err.message);
       console.log(`[Test 8b] static sticker -> .cvid rejected as expected: "${err.message}"`);
     }
     if (!staticToVidRejected) {
