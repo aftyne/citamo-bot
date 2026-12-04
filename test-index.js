@@ -1,0 +1,238 @@
+// test-index.js — unit tests for withJobSlot concurrency cap and downloadMediaCapped
+import assert from "node:assert/strict";
+import { PassThrough, Readable } from "node:stream";
+import { downloadMediaCapped, withJobSlot } from "./index.js";
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function runTests() {
+  // 1. withJobSlot enforces MAX_CONCURRENT_JOBS = 2 across handoffs and preserves FIFO order
+  {
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const startOrder = [];
+
+    const results = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        withJobSlot(async () => {
+          startOrder.push(i);
+          inFlight += 1;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 15));
+          inFlight -= 1;
+          return i * 2;
+        }),
+      ),
+    );
+
+    assert.equal(peakInFlight, 2);
+    assert.equal(inFlight, 0);
+    assert.deepEqual(startOrder, [0, 1, 2, 3, 4, 5]);
+    assert.deepEqual(results, [0, 2, 4, 6, 8, 10]);
+    console.log("✅ Index Test 1 passed: withJobSlot concurrency cap (2) & FIFO ordering");
+  }
+
+  // 2. withJobSlot releases slots cleanly on error without leaking or over-admitting
+  {
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    const jobs = [0, 1, 2, 3].map((i) =>
+      withJobSlot(async () => {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight -= 1;
+        if (i === 0) throw new Error("boom");
+        return i;
+      }),
+    );
+
+    await assert.rejects(() => jobs[0], { message: "boom" });
+    assert.deepEqual(await Promise.all([jobs[1], jobs[2], jobs[3]]), [1, 2, 3]);
+    assert.equal(peakInFlight, 2);
+    assert.equal(inFlight, 0);
+
+    // Follow-up check: verify semaphore count stays exact after an error handoff
+    let followUpInFlight = 0;
+    let followUpPeak = 0;
+    const gate = deferred();
+    const followUp = [0, 1].map(() =>
+      withJobSlot(async () => {
+        followUpInFlight += 1;
+        followUpPeak = Math.max(followUpPeak, followUpInFlight);
+        await gate.promise;
+        followUpInFlight -= 1;
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(followUpInFlight, 2);
+    gate.resolve();
+    await Promise.all(followUp);
+    assert.equal(followUpPeak, 2);
+    console.log("✅ Index Test 2 passed: withJobSlot error handoff & slot count integrity");
+  }
+
+  // 3. withJobSlot rejects with "Bot is busy" once MAX_QUEUED_JOBS = 10 are waiting
+  {
+    const gate = deferred();
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    // 2 active + 10 queued = 12 accepted
+    const accepted = Array.from({ length: 12 }, (_, i) =>
+      withJobSlot(async () => {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await gate.promise;
+        inFlight -= 1;
+        return i;
+      }),
+    );
+
+    // Allow the first 2 tasks to enter fn() and wait on gate
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(inFlight, 2);
+
+    await assert.rejects(
+      () => withJobSlot(async () => "should-not-run"),
+      (err) => err?.isUserSafe === true && /Bot is busy/i.test(err.message),
+    );
+
+    gate.resolve();
+    const settled = await Promise.all(accepted);
+    assert.equal(settled.length, 12);
+    assert.equal(peakInFlight, 2);
+    assert.equal(inFlight, 0);
+    console.log("✅ Index Test 3 passed: withJobSlot queue overflow cap (10 queued)");
+  }
+
+  // 4. downloadMediaCapped rejects untrusted targets before touching socket or download stream
+  {
+    let getSockCalled = false;
+    let downloadCalled = false;
+    const badTarget = {
+      message: { imageMessage: { url: "http://169.254.169.254/latest/meta-data" } },
+    };
+
+    await assert.rejects(
+      () =>
+        downloadMediaCapped(badTarget, 100, "Too large.", {
+          getSock: async () => {
+            getSockCalled = true;
+            return { updateMediaMessage: () => {} };
+          },
+          downloadStream: async () => {
+            downloadCalled = true;
+            return Readable.from([]);
+          },
+        }),
+      (err) => err?.isUserSafe === true && /untrusted WhatsApp media/i.test(err.message),
+    );
+    assert.equal(getSockCalled, false);
+    assert.equal(downloadCalled, false);
+    console.log("✅ Index Test 4 passed: downloadMediaCapped blocks untrusted targets early");
+  }
+
+  // 5. downloadMediaCapped streams valid media within cap and at exact byte boundary
+  {
+    const validTarget = {
+      message: {
+        imageMessage: { url: "https://mmg.whatsapp.net/v/t62.7118-24/test" },
+      },
+    };
+    const mockGetSock = async () => ({ updateMediaMessage: () => {} });
+
+    const buf1 = await downloadMediaCapped(validTarget, 100, "Too large.", {
+      getSock: mockGetSock,
+      downloadStream: async () => Readable.from([Buffer.from("hello "), Buffer.from("world")]),
+    });
+    assert.deepEqual(buf1, Buffer.from("hello world"));
+
+    const buf2 = await downloadMediaCapped(validTarget, 11, "Too large.", {
+      getSock: mockGetSock,
+      downloadStream: async () => Readable.from([Buffer.from("hello "), Buffer.from("world")]),
+    });
+    assert.deepEqual(buf2, Buffer.from("hello world"));
+    console.log("✅ Index Test 5 passed: downloadMediaCapped streaming happy path & exact boundary");
+  }
+
+  // 6. downloadMediaCapped aborts and destroys stream when cap is exceeded
+  {
+    const validTarget = {
+      message: {
+        stickerMessage: { url: "https://mmg.whatsapp.net/v/t62.15575-24/sticker" },
+      },
+    };
+    let capturedStream;
+
+    await assert.rejects(
+      () =>
+        downloadMediaCapped(validTarget, 10, "Over 10 bytes.", {
+          getSock: async () => ({ updateMediaMessage: () => {} }),
+          downloadStream: async () => {
+            capturedStream = Readable.from([
+              Buffer.alloc(6, 1),
+              Buffer.alloc(6, 2),
+              Buffer.alloc(6, 3),
+            ]);
+            return capturedStream;
+          },
+        }),
+      (err) => err?.isUserSafe === true && err.message === "Over 10 bytes.",
+    );
+    assert.equal(capturedStream.destroyed, true);
+    console.log("✅ Index Test 6 passed: downloadMediaCapped destroys oversized stream");
+  }
+
+  // 7. downloadMediaCapped times out during stream acquisition and mid-stream stall
+  {
+    const validTarget = {
+      message: {
+        audioMessage: { url: "https://mmg.whatsapp.net/v/t62.7114-24/audio" },
+      },
+    };
+    const mockGetSock = async () => ({ updateMediaMessage: () => {} });
+
+    // Subtest A: stream acquisition never resolves
+    await assert.rejects(
+      () =>
+        downloadMediaCapped(validTarget, 100, "Too large.", {
+          getSock: mockGetSock,
+          downloadStream: () => new Promise(() => {}),
+          timeoutMs: 50,
+        }),
+      (err) => err?.isUserSafe === true && /timed out/i.test(err.message),
+    );
+
+    // Subtest B: stream starts then stalls without ending
+    const stalled = new PassThrough();
+    await assert.rejects(
+      () =>
+        downloadMediaCapped(validTarget, 100, "Too large.", {
+          getSock: mockGetSock,
+          downloadStream: async () => {
+            stalled.write(Buffer.from("partial"));
+            return stalled;
+          },
+          timeoutMs: 50,
+        }),
+      (err) => err?.isUserSafe === true && /timed out/i.test(err.message),
+    );
+    assert.equal(stalled.destroyed, true);
+    console.log("✅ Index Test 7 passed: downloadMediaCapped acquisition & mid-stream timeouts");
+  }
+}
+
+runTests().catch((err) => {
+  console.error("❌ Index test suite failed:", err);
+  process.exit(1);
+});

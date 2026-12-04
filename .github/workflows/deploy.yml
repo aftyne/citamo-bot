@@ -27,6 +27,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run offline test suite
+        run: npm test
+
       - name: Trigger locked-down VPS deploy script over SSH
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}

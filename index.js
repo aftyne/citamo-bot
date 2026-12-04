@@ -1,6 +1,7 @@
 // index.js — Baileys socket + .c / .cs / .csc / .cdl / .chelp (.menu) router (see .agents/skills/whatsapp-baileys-architect)
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
@@ -203,7 +204,7 @@ function formatUserError(err, prefix, fallback) {
     : fallback;
 }
 
-async function withJobSlot(fn) {
+export async function withJobSlot(fn) {
   if (activeJobs >= MAX_CONCURRENT_JOBS) {
     if (waitQueue.length >= MAX_QUEUED_JOBS) {
       throw userError("Bot is busy. Try again in a moment.");
@@ -226,9 +227,18 @@ async function withJobSlot(fn) {
 
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 30_000;
 
-async function downloadMediaCapped(targetMsg, maxBytes, limitMsg) {
+export async function downloadMediaCapped(
+  targetMsg,
+  maxBytes,
+  limitMsg,
+  {
+    getSock = getReadySock,
+    downloadStream = downloadMediaMessage,
+    timeoutMs = MEDIA_DOWNLOAD_TIMEOUT_MS,
+  } = {},
+) {
   assertValidWhatsAppMediaTarget(targetMsg);
-  const sock = await getReadySock();
+  const sock = await getSock();
 
   let stream = null;
   let timedOut = false;
@@ -240,13 +250,12 @@ async function downloadMediaCapped(targetMsg, maxBytes, limitMsg) {
       const timeoutErr = userError("Media download timed out. Resend the file and try again.");
       stream?.destroy(timeoutErr);
       reject(timeoutErr);
-    }, MEDIA_DOWNLOAD_TIMEOUT_MS);
-    timer.unref?.();
+    }, timeoutMs);
   });
 
   try {
     stream = await Promise.race([
-      downloadMediaMessage(
+      downloadStream(
         targetMsg,
         "stream",
         {},
@@ -1740,12 +1749,18 @@ function shutdown(signal) {
   } catch {}
   setTimeout(() => process.exit(0), 500).unref();
 }
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
-startSock().catch((err) => {
-  console.error("Initial WhatsApp startup failed:", err?.message || err);
-  activeSock = null;
-  stopHeartbeat();
-  scheduleReconnect(false);
-});
+if (isMainModule) {
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+
+  startSock().catch((err) => {
+    console.error("Initial WhatsApp startup failed:", err?.message || err);
+    activeSock = null;
+    stopHeartbeat();
+    scheduleReconnect(false);
+  });
+}
