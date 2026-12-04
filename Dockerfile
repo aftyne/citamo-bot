@@ -28,6 +28,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 # Copy bot source files
 COPY --chown=node:node index.js downloader.js sticker.js pdf.js ./
+COPY --chown=node:node lib ./lib
 
 # Pre-create mount points owned by non-root `node` (UID/GID 1000)
 RUN mkdir -p /app/auth_info_baileys /app/temp && \
