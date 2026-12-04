@@ -14,7 +14,6 @@ import makeWASocket, {
   generateWAMessage,
   generateMessageIDV2,
 } from "@whiskeysockets/baileys";
-import { Boom } from "@hapi/boom";
 import pino from "pino";
 import qrcode from "qrcode-terminal";
 import {
@@ -23,6 +22,7 @@ import {
   downloadAudioMp3,
   downloadClipForSoundSticker,
   isPinterestUrl,
+  killActiveChildren,
   probeMediaInfo,
   redactUrlCredentials,
   TEMP_ROOT,
@@ -315,7 +315,7 @@ async function sendSafe(jid, content, options) {
 
 async function sendSoundStickerSafe(
   jid,
-  { stickerBuffer, isAnimated, audioBuffer, audioSeconds, audioDebug },
+  { stickerBuffer, isAnimated, audioBuffer, audioSeconds },
   options = {},
 ) {
   const sock = await getReadySock();
@@ -360,10 +360,6 @@ async function sendSoundStickerSafe(
 
   fullMsg.message.stickerMessage[SOUND_STICKER_AUDIO] = audioMedia.audioMessage;
   rememberSentId(fullMsg.key?.id);
-  // temporary debug log for iOS .cscs audio investigation
-  console.log(
-    `[.cscs debug] audio=${(audioBuffer.length / 1024).toFixed(1)}KB seconds=${audioSeconds} animated=${Boolean(isAnimated)} sticker=${(stickerBuffer.length / 1024).toFixed(1)}KB meta=${JSON.stringify(audioDebug || null)}`,
-  );
   await sock.relayMessage(jid, fullMsg.message, { messageId: fullMsg.key.id });
   return fullMsg;
 }
@@ -546,7 +542,7 @@ async function startSock() {
       stopHeartbeat();
       sock.ev.removeAllListeners();
       if (shuttingDown) return;
-      const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
 
       if (statusCode === DisconnectReason.loggedOut) {
         console.error(
@@ -571,7 +567,7 @@ async function startSock() {
       if (statusCode === 405) {
         cachedWaVersion = null;
       }
-      console.log(`Connection closed (code ${statusCode}).`);
+      console.log(`Connection closed (code ${statusCode ?? "unknown"}).`);
       scheduleReconnect(false);
     }
   });
@@ -757,7 +753,7 @@ async function handleCdlMenu(msg, menuKey, url) {
   const jid = msg.key.remoteJid;
   const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
 
-  await react("🔍");
+  await react("🔍").catch(() => {});
   try {
     const info = await withJobSlot(() => probeMediaInfo(url));
 
@@ -780,12 +776,10 @@ async function handleCdlMenu(msg, menuKey, url) {
       `\`2\` or \`mp3\`: Audio only (MP3)\n\n` +
       `_Expires in 2 minutes._`;
 
-    const sentMsg = await sendSafe(jid, { text: menuText }, { quoted: msg });
+    await sendSafe(jid, { text: menuText }, { quoted: msg });
     setPendingCdlMenu(menuKey, {
       url,
       title: info.title,
-      originalMsg: msg,
-      promptMsgId: sentMsg?.key?.id,
     });
   } catch (err) {
     console.error(`Command .cdl menu failed for ${safeLogUrl(url)}:`, err.message);
@@ -802,7 +796,7 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "", preResol
   const jid = msg.key.remoteJid;
   const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
 
-  await react("⏳");
+  await react("⏳").catch(() => {});
   let media;
   try {
     await withJobSlot(async () => {
@@ -884,7 +878,7 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "", preResol
       }
     });
 
-    await react("✅");
+    await react("✅").catch(() => {});
   } catch (err) {
     console.error(`Command .cdl (${format}) failed for ${safeLogUrl(url)}:`, err.message);
     await react("❌").catch(() => {});
@@ -941,7 +935,7 @@ async function handleStickerCommand(msg, content, { crop, url }) {
     return;
   }
 
-  await react("⏳");
+  await react("⏳").catch(() => {});
   try {
     if (mediaInfo?.fileLength > MAX_STICKER_BYTES) {
       throw userError("Media is over the 15 MB sticker limit.");
@@ -971,7 +965,7 @@ async function handleStickerCommand(msg, content, { crop, url }) {
       await sendSafe(jid, { sticker: stickerBuffer }, { quoted: msg });
     });
 
-    await react("✅");
+    await react("✅").catch(() => {});
   } catch (err) {
     console.error(`Command .csc failed:`, err.message);
     await react("❌").catch(() => {});
@@ -1056,7 +1050,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       visualInfo,
       crop,
       durationSec,
-      originalMsg: msg,
     });
     await sendSafe(
       jid,
@@ -1077,7 +1070,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       audioInfo,
       crop,
       durationSec,
-      originalMsg: msg,
     });
     await sendSafe(
       jid,
@@ -1097,7 +1089,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       if (quotedAudio.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
         throw userError("Audio is over the 15 MB sound sticker limit.");
       }
-      await react("⏳");
+      await react("⏳").catch(() => {});
       await withJobSlot(async () => {
         const [visualBuffer, audioBuffer] = await Promise.all([
           downloadMediaCapped(directTargetMsg, MAX_STICKER_BYTES, "Media is over the 15 MB sticker limit."),
@@ -1117,7 +1109,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
         );
         await sendSoundStickerSafe(jid, result, { quoted: msg });
       });
-      await react("✅");
+      await react("✅").catch(() => {});
       return;
     }
 
@@ -1126,7 +1118,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       if (directVisual.fileLength > MAX_STICKER_BYTES) {
         throw userError("Media is over the 15 MB sticker limit.");
       }
-      await react("⏳");
+      await react("⏳").catch(() => {});
       let noAudioFallback = false;
       await withJobSlot(async () => {
         const videoBuffer = await downloadMediaCapped(
@@ -1160,7 +1152,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
         await promptForAudio(directTargetMsg, directVisual, "This video has no audio.\n\n");
         return;
       }
-      await react("✅");
+      await react("✅").catch(() => {});
       return;
     }
 
@@ -1169,7 +1161,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       if (quotedVisual.fileLength > MAX_STICKER_BYTES) {
         throw userError("Media is over the 15 MB sticker limit.");
       }
-      await react("⏳");
+      await react("⏳").catch(() => {});
       let noAudioFallback = false;
       await withJobSlot(async () => {
         const videoBuffer = await downloadMediaCapped(
@@ -1203,7 +1195,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
         await promptForAudio(quotedTargetMsg, quotedVisual, "This video has no audio.\n\n");
         return;
       }
-      await react("✅");
+      await react("✅").catch(() => {});
       return;
     }
 
@@ -1212,7 +1204,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       if (quotedAudio.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
         throw userError("Audio is over the 15 MB sound sticker limit.");
       }
-      await react("⏳");
+      await react("⏳").catch(() => {});
       let vidMedia;
       try {
         await withJobSlot(async () => {
@@ -1263,7 +1255,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       } finally {
         if (vidMedia?.cleanup) await vidMedia.cleanup();
       }
-      await react("✅");
+      await react("✅").catch(() => {});
       return;
     }
 
@@ -1272,7 +1264,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       if (quotedVisual.fileLength > MAX_STICKER_BYTES) {
         throw userError("Media is over the 15 MB sticker limit.");
       }
-      await react("⏳");
+      await react("⏳").catch(() => {});
       let audioMedia;
       try {
         await withJobSlot(async () => {
@@ -1302,13 +1294,13 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       } finally {
         if (audioMedia?.cleanup) await audioMedia.cleanup();
       }
-      await react("✅");
+      await react("✅").catch(() => {});
       return;
     }
 
     // 6. Standalone URL (`.cscs [crop] <video-url>`)
     if (!directVisual && !quotedVisual && !quotedAudio && url) {
-      await react("⏳");
+      await react("⏳").catch(() => {});
       let vidMedia;
       try {
         await withJobSlot(async () => {
@@ -1354,7 +1346,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       } finally {
         if (vidMedia?.cleanup) await vidMedia.cleanup();
       }
-      await react("✅");
+      await react("✅").catch(() => {});
       return;
     }
 
@@ -1402,7 +1394,7 @@ async function handleSoundStickerPair(msg, entry, { targetMsg, mediaInfo }) {
   const audioTargetMsg = entry.awaiting === "audio" ? targetMsg : entry.audioTargetMsg;
   const audioInfo = entry.awaiting === "audio" ? mediaInfo : entry.audioInfo;
 
-  await react("⏳");
+  await react("⏳").catch(() => {});
   try {
     if (visualInfo.fileLength > MAX_STICKER_BYTES) {
       throw userError("Media is over the 15 MB sticker limit.");
@@ -1441,7 +1433,7 @@ async function handleSoundStickerPair(msg, entry, { targetMsg, mediaInfo }) {
       await sendSoundStickerSafe(jid, result, { quoted: msg });
     });
 
-    await react("✅");
+    await react("✅").catch(() => {});
   } catch (err) {
     console.error("Command .cscs pair failed:", err.message);
     await react("❌").catch(() => {});
@@ -1480,7 +1472,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
     return;
   }
 
-  await react("⏳");
+  await react("⏳").catch(() => {});
   let media;
   try {
     if (Number(stickerNode.fileLength || 0) > MAX_STICKER_CONVERT_BYTES) {
@@ -1535,7 +1527,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
       }
     });
 
-    await react("✅");
+    await react("✅").catch(() => {});
   } catch (err) {
     console.error(`Command .c${targetFormat} failed:`, err.message);
     await react("❌").catch(() => {});
@@ -1553,7 +1545,7 @@ async function handleStatusCommand(msg, url) {
   const jid = msg.key.remoteJid;
   const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
 
-  await react("⏳");
+  await react("⏳").catch(() => {});
   let media;
   try {
     await withJobSlot(async () => {
@@ -1578,7 +1570,7 @@ async function handleStatusCommand(msg, url) {
       }
     });
 
-    await react("✅");
+    await react("✅").catch(() => {});
   } catch (err) {
     console.error(`Command .cs failed for ${safeLogUrl(url)}:`, err.message);
     await react("❌").catch(() => {});
@@ -1664,7 +1656,7 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
 
   const useDocumentMsg = docInfo?.isPdf ? targetMsg : null;
 
-  await react("⏳");
+  await react("⏳").catch(() => {});
   let result;
   try {
     if (useDocumentMsg && docInfo.fileLength > MAX_PDF_BYTES) {
@@ -1718,7 +1710,7 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
       }
     });
 
-    await react("✅");
+    await react("✅").catch(() => {});
   } catch (err) {
     console.error("Command .cpng failed:", err.message);
     await react("❌").catch(() => {});
@@ -1741,6 +1733,7 @@ function shutdown(signal) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  killActiveChildren();
   console.log(`Received ${signal}. Closing WhatsApp socket cleanly...`);
   try {
     activeSock?.ws?.close();

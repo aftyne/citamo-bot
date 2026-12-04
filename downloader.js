@@ -339,6 +339,37 @@ export function sanitizeFileName(rawTitle) {
   return cleaned || "audio";
 }
 
+const activeChildren = new Set();
+
+function killChildTree(child) {
+  if (!child) return;
+  if (process.platform === "win32" && child.pid) {
+    execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
+  } else if (child.pid) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    }
+  } else {
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+  }
+}
+
+/**
+ * Terminate all active subprocess trees (called during graceful shutdown).
+ */
+export function killActiveChildren() {
+  for (const child of activeChildren) {
+    killChildTree(child);
+  }
+  activeChildren.clear();
+}
+
 /**
  * Run a binary with array args (no shell), enforcing a single unified timeout
  * that kills the entire process tree and sanitizes user-facing errors.
@@ -356,6 +387,7 @@ export function run(cmd, args, timeoutMs = TIMEOUT_MS) {
         detached: process.platform !== "win32",
       },
       (err, stdout, stderr) => {
+        activeChildren.delete(child);
         clearTimeout(timer);
         if (timedOut) {
           console.error(`[downloader] ${cmd} timed out after ${timeoutMs / 1000}s`);
@@ -390,19 +422,11 @@ export function run(cmd, args, timeoutMs = TIMEOUT_MS) {
       },
     );
 
+    activeChildren.add(child);
+
     const timer = setTimeout(() => {
       timedOut = true;
-      if (process.platform === "win32" && child.pid) {
-        execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], () => {});
-      } else if (child.pid) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          child.kill("SIGKILL");
-        }
-      } else {
-        child.kill("SIGKILL");
-      }
+      killChildTree(child);
     }, timeoutMs);
   });
 }
@@ -2282,25 +2306,33 @@ async function resolveCarouselPost(url, jobDir, existingAudioPath = null, preRes
   const slides = new Array(targetUrls.length);
   const slideCodecs = new Array(targetUrls.length);
   let cursor = 0;
+  let aborted = false;
 
   const worker = async () => {
-    while (cursor < targetUrls.length) {
+    while (cursor < targetUrls.length && !aborted) {
       const idx = cursor++;
       const slideUrl = targetUrls[idx];
       const slidePath = path.join(jobDir, `slide_${String(idx + 1).padStart(3, "0")}.jpg`);
-      await downloadSafeBinary(slideUrl, slidePath, MAX_SLIDE_BYTES);
-      const { video } = await probeCodecs(slidePath);
-      if (!video) {
-        throw new Error(`Downloaded carousel slide ${idx + 1} is not a valid image`);
+      try {
+        await downloadSafeBinary(slideUrl, slidePath, MAX_SLIDE_BYTES);
+        const { video } = await probeCodecs(slidePath);
+        if (!video) {
+          throw new Error(`Downloaded carousel slide ${idx + 1} is not a valid image`);
+        }
+        slideCodecs[idx] = video;
+        slides[idx] = slidePath;
+      } catch (err) {
+        aborted = true;
+        throw err;
       }
-      slideCodecs[idx] = video;
-      slides[idx] = slidePath;
     }
   };
 
-  await Promise.all(
+  const results = await Promise.allSettled(
     Array.from({ length: Math.min(CAROUSEL_CONCURRENCY, targetUrls.length) }, () => worker()),
   );
+  const firstErr = results.find((r) => r.status === "rejected");
+  if (firstErr) throw firstErr.reason;
 
   let audioPath = null;
   if (existingAudioPath && fs.existsSync(existingAudioPath)) {
@@ -2429,29 +2461,39 @@ export async function buildCarouselStatusVideo(slides, audioPath, jobDir) {
 
   const normPaths = new Array(slides.length);
   let slideCursor = 0;
+  let aborted = false;
   const normWorker = async () => {
-    while (slideCursor < slides.length) {
+    while (slideCursor < slides.length && !aborted) {
       const i = slideCursor++;
       const normName = `norm_${String(i + 1).padStart(3, "0")}.jpg`;
       const normPath = path.join(jobDir, normName);
-      await run("ffmpeg", [
-        "-y",
-        ...FFMPEG_THREAD_ARGS,
-        ...FFMPEG_SAFE_INPUT_PROTOCOLS,
-        "-i",
-        slides[i],
-        "-frames:v",
-        "1",
-        "-vf",
-        "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p",
-        "-q:v",
-        "2",
-        normPath,
-      ]);
-      normPaths[i] = { normName, normPath };
+      try {
+        await run("ffmpeg", [
+          "-y",
+          ...FFMPEG_THREAD_ARGS,
+          ...FFMPEG_SAFE_INPUT_PROTOCOLS,
+          "-i",
+          slides[i],
+          "-frames:v",
+          "1",
+          "-vf",
+          "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p",
+          "-q:v",
+          "2",
+          normPath,
+        ]);
+        normPaths[i] = { normName, normPath };
+      } catch (err) {
+        aborted = true;
+        throw err;
+      }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(2, slides.length) }, () => normWorker()));
+  const normResults = await Promise.allSettled(
+    Array.from({ length: Math.min(2, slides.length) }, () => normWorker()),
+  );
+  const firstNormErr = normResults.find((r) => r.status === "rejected");
+  if (firstNormErr) throw firstNormErr.reason;
 
   const concatLines = ["ffconcat version 1.0"];
   for (const item of normPaths) {
@@ -2734,6 +2776,10 @@ export async function downloadAndOptimizeForStatus(url) {
             fs.existsSync(rawCandidate) ? rawCandidate : null,
           );
           if (carousel) {
+            if (carousel.isGif && carousel.filePath) {
+              const parts = await optimizeAndSplitForStatus(carousel.filePath, jobDir);
+              return { parts, cleanup };
+            }
             const slideList = carousel.slides || (carousel.filePath ? [carousel.filePath] : []);
             const parts = await buildCarouselStatusVideo(
               slideList,
@@ -2750,6 +2796,10 @@ export async function downloadAndOptimizeForStatus(url) {
     const carousel = await resolveCarouselPost(resolved.canonicalUrl, jobDir);
     if (!carousel) {
       throw userError("Could not extract slides from this photo post.");
+    }
+    if (carousel.isGif && carousel.filePath) {
+      const parts = await optimizeAndSplitForStatus(carousel.filePath, jobDir);
+      return { parts, cleanup };
     }
     const slideList = carousel.slides || (carousel.filePath ? [carousel.filePath] : []);
     const parts = await buildCarouselStatusVideo(slideList, carousel.audioPath || null, jobDir);
@@ -2863,6 +2913,10 @@ export async function downloadClipForSoundSticker(
       if (err?.isContentBlock || err?.isAuthRequired || /NSFW or age-restricted/i.test(err?.message)) {
         throw err;
       }
+      const staleClips = (await fs.promises.readdir(jobDir)).filter((f) => f.startsWith("clip."));
+      await Promise.all(
+        staleClips.map((f) => fs.promises.unlink(path.join(jobDir, f)).catch(() => {})),
+      );
       // Retry without --download-sections for extractors that reject section ranges
       try {
         out = await run(

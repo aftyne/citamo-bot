@@ -209,7 +209,7 @@ export async function convertPdfToPngs({
         ["-f", String(start), "-l", String(end), inputPath],
         PDFINFO_TIMEOUT_MS,
       );
-      effectiveMaxEdgePts = Math.max(effectiveMaxEdgePts, parsePdfInfo(rangeInfoOut).maxEdgePts);
+      effectiveMaxEdgePts = parsePdfInfo(rangeInfoOut).maxEdgePts || maxEdgePts;
     }
 
     const estMaxPx = effectiveMaxEdgePts ? (effectiveMaxEdgePts / 72) * PDF_RENDER_DPI : 0;
