@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
-  assertSafePublicUrl,
+  downloadSafeToFile,
   run,
   sanitizeFileName,
   TEMP_ROOT,
@@ -113,82 +113,31 @@ export async function assertPdfMagicBytes(filePath) {
  * Download a public PDF URL safely with redirect SSRF checks and a 20 MB streaming ceiling.
  */
 export async function fetchPdfFromUrl(url, jobDir, { allowLoopbackForTests = false } = {}) {
-  let currentUrl = url;
-  let parsed;
-  let res;
-
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    parsed = await assertSafePublicUrl(currentUrl, {
-      allowAnyPublicDomain: true,
-      allowLoopbackForTests,
-    });
-    res = await fetch(currentUrl, {
-      redirect: "manual",
-      referrerPolicy: "no-referrer",
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        Accept: "application/pdf,*/*;q=0.8",
-      },
-    });
-
-    if ([301, 302, 303, 307, 308].includes(res.status)) {
-      const location = res.headers.get("location");
-      res.body?.cancel?.().catch(() => {});
-      if (!location || hop === MAX_REDIRECTS) {
-        throw userError("Too many or invalid redirects.");
+  const dl = await downloadSafeToFile(url, {
+    destPath: path.join(jobDir, "input.pdf"),
+    maxBytes: MAX_PDF_BYTES,
+    timeoutMs: FETCH_TIMEOUT_MS,
+    maxRedirects: MAX_REDIRECTS,
+    allowAnyPublicDomain: true,
+    allowLoopbackForTests,
+    headers: {
+      Accept: "application/pdf,*/*;q=0.8",
+    },
+    redirectErrorMsg: "Too many or invalid redirects.",
+    sizeErrorMsg: "PDF is over the 20 MB limit.",
+    onResponse: ({ res }) => {
+      if (!res.ok) {
+        res.body?.cancel?.().catch(() => {});
+        if (res.status === 404) throw userError("PDF link not found (404).");
+        if (res.status === 403) throw userError("PDF link returned access denied.");
+        throw new Error(`Failed to fetch PDF URL (HTTP ${res.status})`);
       }
-      currentUrl = new URL(location, parsed).toString();
-      continue;
-    }
-    break;
-  }
-
-  if (!res.ok) {
-    res.body?.cancel?.().catch(() => {});
-    if (res.status === 404) throw userError("PDF link not found (404).");
-    if (res.status === 403) throw userError("PDF link returned access denied.");
-    throw new Error(`Failed to fetch PDF URL (HTTP ${res.status})`);
-  }
-
-  const contentLength = Number(res.headers.get("content-length") || 0);
-  if (contentLength > MAX_PDF_BYTES) {
-    res.body?.cancel?.().catch(() => {});
-    throw userError("PDF is over the 20 MB limit.");
-  }
-
-  const inputPath = path.join(jobDir, "input.pdf");
-  const writer = fs.createWriteStream(inputPath);
-  let totalBytes = 0;
-
-  try {
-    if (!res.body) throw new Error("Empty response body");
-    for await (const chunk of res.body) {
-      totalBytes += chunk.length;
-      if (totalBytes > MAX_PDF_BYTES) {
-        throw userError("PDF is over the 20 MB limit.");
-      }
-      if (!writer.write(chunk)) {
-        await new Promise((resolve, reject) => {
-          writer.once("drain", resolve);
-          writer.once("error", reject);
-        });
-      }
-    }
-    await new Promise((resolve, reject) => {
-      writer.end(resolve);
-      writer.once("error", reject);
-    });
-  } catch (err) {
-    res.body?.cancel?.().catch(() => {});
-    writer.destroy();
-    throw err;
-  }
+    },
+  });
 
   let baseName = "document";
   try {
-    const rawBase = decodeURIComponent(path.posix.basename(parsed.pathname) || "");
+    const rawBase = decodeURIComponent(path.posix.basename(dl.parsed.pathname) || "");
     if (rawBase && rawBase !== "/") {
       baseName = rawBase.replace(/\.pdf$/i, "") || "document";
     }
@@ -196,7 +145,7 @@ export async function fetchPdfFromUrl(url, jobDir, { allowLoopbackForTests = fal
     // keep default baseName
   }
 
-  return { inputPath, baseName };
+  return { inputPath: dl.destPath, baseName };
 }
 
 async function runPoppler(cmd, args, timeoutMs) {

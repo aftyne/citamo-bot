@@ -5,6 +5,8 @@ import dns from "node:dns";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 const envPath = path.join(process.cwd(), ".env");
 if (fs.existsSync(envPath)) {
@@ -188,12 +190,20 @@ const AUTH_REQUIRED_MSG =
 const COOKIES_BROWSER_REGEX = /^[a-z0-9_-]+(?::[a-z0-9_ .+-]+)?$/i;
 let warnedMissingCookies = false;
 
-export function getYtDlpCookieArgs() {
+export function getYtDlpCookieArgs(jobDir = null) {
   const cookiesFile = (process.env.YTDLP_COOKIES_FILE || "").trim();
   if (cookiesFile) {
     const resolvedPath = path.resolve(cookiesFile);
     try {
       if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
+        if (jobDir) {
+          const jobCookiesPath = path.join(jobDir, "cookies.txt");
+          fs.copyFileSync(resolvedPath, jobCookiesPath);
+          try {
+            fs.chmodSync(jobCookiesPath, 0o600);
+          } catch {}
+          return ["--cookies", jobCookiesPath];
+        }
         return ["--cookies", resolvedPath];
       }
     } catch {
@@ -224,6 +234,7 @@ export function getYtDlpCookieArgs() {
 }
 
 export const FFMPEG_SAFE_INPUT_PROTOCOLS = ["-protocol_whitelist", "file,pipe"];
+export const FFMPEG_THREAD_ARGS = ["-threads", "2"];
 export const UNSAFE_FFMPEG_FORMATS = new Set([
   "hls",
   "applehttp",
@@ -247,7 +258,7 @@ function classifyMatchFilterError(text = "") {
   return userError(NSFW_BLOCK_MSG, { isContentBlock: true });
 }
 
-function getYtDlpSecurityArgs(includeMatchFilter = true, extraMatchFilter = "") {
+function getYtDlpSecurityArgs(includeMatchFilter = true, extraMatchFilter = "", jobDir = null) {
   const args = ["--age-limit", "17", "--socket-timeout", "20"];
   if (includeMatchFilter) {
     const filter = extraMatchFilter
@@ -258,7 +269,7 @@ function getYtDlpSecurityArgs(includeMatchFilter = true, extraMatchFilter = "") 
   if (process.env.YTDLP_PROXY) {
     args.push("--proxy", process.env.YTDLP_PROXY);
   }
-  args.push(...getYtDlpCookieArgs());
+  args.push(...getYtDlpCookieArgs(jobDir));
   return args;
 }
 
@@ -647,6 +658,19 @@ async function withJobDir(prefix, fn) {
     await cleanup().catch(() => {});
     throw err;
   }
+}
+
+async function runYtDlpEphemeral(buildArgs, timeoutMs) {
+  if (!(process.env.YTDLP_COOKIES_FILE || "").trim()) {
+    return run("yt-dlp", buildArgs(null), timeoutMs);
+  }
+  return withJobDir("ytdlp", async (dir, cleanup) => {
+    try {
+      return await run("yt-dlp", buildArgs(dir), timeoutMs);
+    } finally {
+      await cleanup().catch(() => {});
+    }
+  });
 }
 
 const BROWSER_USER_AGENT =
@@ -1196,14 +1220,13 @@ export async function resolvePinterestMedia(url) {
   // Step B: Tier 1 Extraction via yt-dlp --ignore-no-formats-error --dump-single-json
   if (isPinterest) {
     try {
-      const out = await run(
-        "yt-dlp",
-        [
+      const out = await runYtDlpEphemeral(
+        (dir) => [
           "--ignore-no-formats-error",
           "--dump-single-json",
           "--no-playlist",
           "--no-warnings",
-          ...getYtDlpSecurityArgs(false),
+          ...getYtDlpSecurityArgs(false, "", dir),
           "--",
           canonicalUrl,
         ],
@@ -1531,15 +1554,14 @@ export async function probeMediaInfo(url) {
   }
 
   try {
-    const out = await run(
-      "yt-dlp",
-      [
+    const out = await runYtDlpEphemeral(
+      (dir) => [
         "--ignore-no-formats-error",
         "--dump-single-json",
         "--playlist-items",
         "1-15",
         "--no-warnings",
-        ...getYtDlpSecurityArgs(false),
+        ...getYtDlpSecurityArgs(false, "", dir),
         "--",
         resolved.canonicalUrl,
       ],
@@ -1681,9 +1703,9 @@ async function downloadRawToJobDir(url, jobDir, { maxDurationSec = 1800 } = {}) 
     "--no-playlist",
     "--no-live-from-start",
     "--max-filesize",
-    "500M",
+    "200M",
     "--no-progress",
-    ...getYtDlpSecurityArgs(true, maxDurationSec ? `duration <? ${maxDurationSec}` : ""),
+    ...getYtDlpSecurityArgs(true, maxDurationSec ? `duration <? ${maxDurationSec}` : "", jobDir),
     "-f",
     FORMAT,
     "--merge-output-format",
@@ -1707,7 +1729,7 @@ async function downloadRawToJobDir(url, jobDir, { maxDurationSec = 1800 } = {}) 
   assertSafeContentMetadata(printedTitle);
 
   if (!fs.existsSync(rawPath)) {
-    throw userError("Could not download video. It may be unavailable or over 500 MB.");
+    throw userError("Could not download video. It may be unavailable or over 200 MB.");
   }
   return rawPath;
 }
@@ -1733,6 +1755,7 @@ export async function ensureWhatsAppCodecs(filePath, jobDir) {
   const ffmpegArgs = needsVideoTranscode
     ? [
         "-y",
+        ...FFMPEG_THREAD_ARGS,
         ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         "-i",
         filePath,
@@ -1756,6 +1779,7 @@ export async function ensureWhatsAppCodecs(filePath, jobDir) {
       ]
     : [
         "-y",
+        ...FFMPEG_THREAD_ARGS,
         ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         "-i",
         filePath,
@@ -1794,6 +1818,7 @@ export async function ensureMp3Audio(filePath, jobDir) {
   const mp3Path = path.join(jobDir, "audio_final.mp3");
   await run("ffmpeg", [
     "-y",
+    ...FFMPEG_THREAD_ARGS,
     ...FFMPEG_SAFE_INPUT_PROTOCOLS,
     "-i",
     filePath,
@@ -1817,9 +1842,9 @@ async function extractTikTokAudioViaVideoRewrite(canonicalUrl, jobDir) {
     "--no-playlist",
     "--no-live-from-start",
     "--max-filesize",
-    "500M",
+    "200M",
     "--no-progress",
-    ...getYtDlpSecurityArgs(true),
+    ...getYtDlpSecurityArgs(true, "", jobDir),
     "-f",
     "bestaudio/best",
     "-x",
@@ -1923,9 +1948,9 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
         "--no-playlist",
         "--no-live-from-start",
         "--max-filesize",
-        "500M",
+        "200M",
         "--no-progress",
-        ...getYtDlpSecurityArgs(true, "duration <? 3600"),
+        ...getYtDlpSecurityArgs(true, "duration <? 3600", jobDir),
         "-f",
         "bestaudio/best",
         "-x",
@@ -1986,10 +2011,10 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
     const printedTitle = (out || "").trim().split(/\r?\n/).filter(Boolean).pop() || "";
     assertSafeContentMetadata(printedTitle);
     const files = (await fs.promises.readdir(jobDir)).filter(
-      (f) => !f.endsWith(".part") && !f.endsWith(".ytdl"),
+      (f) => f.startsWith("audio.") && !f.endsWith(".part") && !f.endsWith(".ytdl"),
     );
     if (files.length === 0) {
-      throw userError("Could not download audio. It may be unavailable or over 500 MB.");
+      throw userError("Could not download audio. It may be unavailable or over 200 MB.");
     }
 
     const rawFilePath = path.join(jobDir, files[0]);
@@ -2007,6 +2032,100 @@ export async function downloadAudioMp3(url, preferredTitle = "") {
 }
 
 /**
+ * Safely fetch a remote file over HTTP(S) with per-hop SSRF/redirect checks,
+ * optional response validation/early-exit hook, and bounded streaming via pipeline().
+ */
+export async function downloadSafeToFile(
+  url,
+  {
+    destPath,
+    resolveDestPath,
+    maxBytes,
+    timeoutMs = CAROUSEL_FETCH_TIMEOUT_MS,
+    maxRedirects = CAROUSEL_MAX_REDIRECTS,
+    headers = {},
+    allowAnyPublicDomain = false,
+    allowLoopbackForTests = false,
+    redirectErrorMsg = "Too many or invalid redirects.",
+    sizeErrorMsg = "File is over the size limit.",
+    onResponse,
+  },
+) {
+  let currentUrl = url;
+  let parsed;
+  let res;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    parsed = await assertSafePublicUrl(currentUrl, {
+      allowAnyPublicDomain,
+      allowLoopbackForTests,
+    });
+    res = await fetch(currentUrl, {
+      redirect: "manual",
+      referrerPolicy: "no-referrer",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        "User-Agent": BROWSER_USER_AGENT,
+        ...headers,
+      },
+    });
+
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      const location = res.headers.get("location");
+      res.body?.cancel?.().catch(() => {});
+      if (!location || hop === maxRedirects) {
+        throw userError(redirectErrorMsg);
+      }
+      currentUrl = new URL(location, parsed).toString();
+      continue;
+    }
+    break;
+  }
+
+  if (onResponse) {
+    const hookRes = await onResponse({ res, parsed, currentUrl });
+    if (hookRes && Object.hasOwn(hookRes, "earlyReturn")) {
+      return { earlyReturn: hookRes.earlyReturn, parsed, res, currentUrl };
+    }
+  } else if (!res.ok) {
+    res.body?.cancel?.().catch(() => {});
+    throw new Error(`Failed to fetch URL (HTTP ${res?.status ?? "unknown"})`);
+  }
+
+  const contentLength = Number(res.headers.get("content-length") || 0);
+  if (contentLength > maxBytes) {
+    res.body?.cancel?.().catch(() => {});
+    throw userError(sizeErrorMsg);
+  }
+
+  if (!res.body) {
+    throw new Error("Empty response body");
+  }
+
+  const finalDestPath = resolveDestPath ? resolveDestPath({ res, parsed, currentUrl }) : destPath;
+  let totalBytes = 0;
+  const limiter = new Transform({
+    transform(chunk, _encoding, cb) {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        cb(userError(sizeErrorMsg));
+        return;
+      }
+      cb(null, chunk);
+    },
+  });
+
+  try {
+    await pipeline(Readable.fromWeb(res.body), limiter, fs.createWriteStream(finalDestPath));
+  } catch (err) {
+    await fs.promises.unlink(finalDestPath).catch(() => {});
+    throw err;
+  }
+
+  return { destPath: finalDestPath, parsed, res, currentUrl, bytes: totalBytes };
+}
+
+/**
  * Safely download a remote binary asset (image slide or audio track) with
  * manual redirect validation via assertSafePublicUrl and streaming size cap.
  */
@@ -2016,69 +2135,20 @@ async function downloadSafeBinary(
   maxBytes,
   timeoutMs = CAROUSEL_FETCH_TIMEOUT_MS,
 ) {
-  let currentUrl = url;
-  let parsed;
-  let res;
-
-  for (let hop = 0; hop <= CAROUSEL_MAX_REDIRECTS; hop++) {
-    parsed = await assertSafePublicUrl(currentUrl);
-    res = await fetch(currentUrl, {
-      redirect: "manual",
-      referrerPolicy: "no-referrer",
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-      },
-    });
-
-    if ([301, 302, 303, 307, 308].includes(res.status)) {
-      const location = res.headers.get("location");
-      res.body?.cancel?.().catch(() => {});
-      if (!location || hop === CAROUSEL_MAX_REDIRECTS) {
-        throw userError("Too many or invalid redirects while fetching slides.");
+  await downloadSafeToFile(url, {
+    destPath,
+    maxBytes,
+    timeoutMs,
+    maxRedirects: CAROUSEL_MAX_REDIRECTS,
+    redirectErrorMsg: "Too many or invalid redirects while fetching slides.",
+    sizeErrorMsg: "A slide or audio track in this post is over the size limit.",
+    onResponse: ({ res }) => {
+      if (!res.ok || !res.body) {
+        res?.body?.cancel?.().catch(() => {});
+        throw new Error(`Failed to fetch carousel asset (HTTP ${res?.status ?? "unknown"})`);
       }
-      currentUrl = new URL(location, parsed).toString();
-      continue;
-    }
-    break;
-  }
-
-  if (!res.ok || !res.body) {
-    res?.body?.cancel?.().catch(() => {});
-    throw new Error(`Failed to fetch carousel asset (HTTP ${res?.status ?? "unknown"})`);
-  }
-
-  const contentLength = Number(res.headers.get("content-length") || 0);
-  if (contentLength > maxBytes) {
-    res.body?.cancel?.().catch(() => {});
-    throw userError("A slide or audio track in this post is over the size limit.");
-  }
-
-  const writer = fs.createWriteStream(destPath);
-  let totalBytes = 0;
-  try {
-    for await (const chunk of res.body) {
-      totalBytes += chunk.byteLength;
-      if (totalBytes > maxBytes) {
-        throw userError("A slide or audio track in this post is over the size limit.");
-      }
-      if (!writer.write(chunk)) {
-        await new Promise((resolve, reject) => {
-          writer.once("drain", resolve);
-          writer.once("error", reject);
-        });
-      }
-    }
-    await new Promise((resolve, reject) => {
-      writer.end(resolve);
-      writer.once("error", reject);
-    });
-  } catch (err) {
-    res.body?.cancel?.().catch(() => {});
-    writer.destroy();
-    throw err;
-  }
+    },
+  });
 
   return destPath;
 }
@@ -2116,15 +2186,14 @@ async function extractCarouselMetadata(url) {
 
   // Try yt-dlp JSON inspection for non-TikTok-photo multi-entry carousels
   try {
-    const out = await run(
-      "yt-dlp",
-      [
+    const out = await runYtDlpEphemeral(
+      (dir) => [
         "--ignore-no-formats-error",
         "--dump-single-json",
         "--playlist-items",
         "1-15",
         "--no-warnings",
-        ...getYtDlpSecurityArgs(false),
+        ...getYtDlpSecurityArgs(false, "", dir),
         "--",
         resolved.canonicalUrl,
       ],
@@ -2265,6 +2334,7 @@ async function resolveCarouselPost(url, jobDir, existingAudioPath = null, preRes
       const gifMp4 = path.join(jobDir, "gif_loop.mp4");
       await run("ffmpeg", [
         "-y",
+        ...FFMPEG_THREAD_ARGS,
         ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         "-i",
         slides[0],
@@ -2311,6 +2381,7 @@ async function splitStatusIfOver60s(optimizedFilePath, jobDir) {
   const segmentPattern = path.join(jobDir, "status_part_%03d.mp4");
   await run("ffmpeg", [
     "-y",
+    ...FFMPEG_THREAD_ARGS,
     ...FFMPEG_SAFE_INPUT_PROTOCOLS,
     "-i",
     optimizedFilePath,
@@ -2365,6 +2436,7 @@ export async function buildCarouselStatusVideo(slides, audioPath, jobDir) {
       const normPath = path.join(jobDir, normName);
       await run("ffmpeg", [
         "-y",
+        ...FFMPEG_THREAD_ARGS,
         ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         "-i",
         slides[i],
@@ -2400,6 +2472,7 @@ export async function buildCarouselStatusVideo(slides, audioPath, jobDir) {
 
   await run("ffmpeg", [
     "-y",
+    ...FFMPEG_THREAD_ARGS,
     ...FFMPEG_SAFE_INPUT_PROTOCOLS,
     "-f",
     "concat",
@@ -2553,6 +2626,7 @@ export async function optimizeAndSplitForStatus(rawFilePath, jobDir) {
   const optimizedFilePath = path.join(jobDir, "status_opt.mp4");
   await run("ffmpeg", [
     "-y",
+    ...FFMPEG_THREAD_ARGS,
     ...FFMPEG_SAFE_INPUT_PROTOCOLS,
     "-i",
     rawFilePath,
@@ -2769,7 +2843,7 @@ export async function downloadClipForSoundSticker(
           "--no-progress",
           "--download-sections",
           `*0-${maxDurationSec}`,
-          ...getYtDlpSecurityArgs(true),
+          ...getYtDlpSecurityArgs(true, "", jobDir),
           "-f",
           fmt,
           "--print",
@@ -2799,7 +2873,7 @@ export async function downloadClipForSoundSticker(
             "--max-filesize",
             "100M",
             "--no-progress",
-            ...getYtDlpSecurityArgs(true, "duration <? 600"),
+            ...getYtDlpSecurityArgs(true, "duration <? 600", jobDir),
             "-f",
             fmt,
             "--print",

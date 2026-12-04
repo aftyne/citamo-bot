@@ -5,9 +5,10 @@ import path from 'node:path';
 import webp from 'node-webpmux';
 import {
   assertSafeLocalMediaHeader,
-  assertSafePublicUrl,
+  downloadSafeToFile,
   downloadVideo,
   FFMPEG_SAFE_INPUT_PROTOCOLS,
+  FFMPEG_THREAD_ARGS,
   isPinterestUrl,
   resolvePinterestMedia,
   run,
@@ -359,120 +360,84 @@ export async function fetchImageFromUrl(
     }
   }
 
-  let parsed;
-  let res;
+  let contentType = '';
+  let extFromMime = null;
+  let urlExt = '';
 
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    parsed = await assertSafePublicUrl(currentUrl, { allowLoopbackForTests });
-    res = await fetch(currentUrl, {
-      redirect: 'manual',
-      referrerPolicy: 'no-referrer',
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-      },
-    });
-
-    if ([301, 302, 303, 307, 308].includes(res.status)) {
-      const location = res.headers.get('location');
-      res.body?.cancel?.().catch(() => {});
-      if (!location || hop === MAX_REDIRECTS) {
-        throw userError('Too many or invalid redirects.');
+  const dl = await downloadSafeToFile(currentUrl, {
+    maxBytes: MAX_FETCH_BYTES,
+    timeoutMs: FETCH_TIMEOUT_MS,
+    maxRedirects: MAX_REDIRECTS,
+    allowLoopbackForTests,
+    headers: {
+      Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+    },
+    redirectErrorMsg: 'Too many or invalid redirects.',
+    sizeErrorMsg: 'Image is over the 15 MB limit.',
+    onResponse: async ({ res, parsed, currentUrl: finalUrl }) => {
+      if (!res.ok) {
+        res.body?.cancel?.().catch(() => {});
+        throw new Error(`Failed to fetch image URL (HTTP ${res.status})`);
       }
-      currentUrl = new URL(location, parsed).toString();
-      continue;
-    }
-    break;
-  }
 
-  if (!res.ok) {
-    res.body?.cancel?.().catch(() => {});
-    throw new Error(`Failed to fetch image URL (HTTP ${res.status})`);
-  }
+      contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      urlExt = path.extname(parsed.pathname).toLowerCase();
+      extFromMime = ALLOWED_IMAGE_MIMES.get(contentType);
+      const hasValidExt = ALLOWED_IMAGE_EXTS.has(urlExt);
 
-  const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-  const urlExt = path.extname(parsed.pathname).toLowerCase();
-
-  const extFromMime = ALLOWED_IMAGE_MIMES.get(contentType);
-  const hasValidExt = ALLOWED_IMAGE_EXTS.has(urlExt);
-
-  if (!extFromMime && !hasValidExt) {
-    res.body?.cancel?.().catch(() => {});
-    if (contentType === 'text/html') {
-      const bareHost = parsed.hostname.replace(/^www\./i, '').replace(/\.+$/, '').toLowerCase();
-      if (VIDEO_PLATFORM_HOSTS.some((h) => bareHost === h || bareHost.endsWith(`.${h}`))) {
-        throw userError(
-          'That link is a video page, not an image. Use `.cscs <url>` for a sound sticker, or send the media directly.',
-        );
-      }
-      const pageMeta = await resolvePinterestMedia(currentUrl);
-      if (pageMeta?.kind === 'video') {
-        const vidMedia = await downloadVideo(pageMeta.canonicalUrl || currentUrl);
-        try {
-          const srcVid = vidMedia.filePath || vidMedia.slides?.[0];
-          if (!srcVid) {
-            throw userError('Could not extract video from that page.');
+      if (!extFromMime && !hasValidExt) {
+        res.body?.cancel?.().catch(() => {});
+        if (contentType === 'text/html') {
+          const bareHost = parsed.hostname.replace(/^www\./i, '').replace(/\.+$/, '').toLowerCase();
+          if (VIDEO_PLATFORM_HOSTS.some((h) => bareHost === h || bareHost.endsWith(`.${h}`))) {
+            throw userError(
+              'That link is a video page, not an image. Use `.cscs <url>` for a sound sticker, or send the media directly.',
+            );
           }
-          const inputPath = path.join(jobDir, `source${path.extname(srcVid) || '.mp4'}`);
-          await fs.promises.copyFile(srcVid, inputPath);
-          const isAnimated = skipAnimatedProbe ? false : await isAnimatedMedia(inputPath, 'video/mp4');
-          return { inputPath, isAnimated, contentType: 'video/mp4' };
-        } finally {
-          await vidMedia.cleanup?.();
+          const pageMeta = await resolvePinterestMedia(finalUrl);
+          if (pageMeta?.kind === 'video') {
+            const vidMedia = await downloadVideo(pageMeta.canonicalUrl || finalUrl);
+            try {
+              const srcVid = vidMedia.filePath || vidMedia.slides?.[0];
+              if (!srcVid) {
+                throw userError('Could not extract video from that page.');
+              }
+              const inputPath = path.join(jobDir, `source${path.extname(srcVid) || '.mp4'}`);
+              await fs.promises.copyFile(srcVid, inputPath);
+              const isAnimated = skipAnimatedProbe ? false : await isAnimatedMedia(inputPath, 'video/mp4');
+              return { earlyReturn: { inputPath, isAnimated, contentType: 'video/mp4' } };
+            } finally {
+              await vidMedia.cleanup?.();
+            }
+          }
+          if (depth < 1 && pageMeta?.images?.length > 0 && pageMeta.images[0] !== finalUrl) {
+            return {
+              earlyReturn: await fetchImageFromUrl(pageMeta.images[0], jobDir, depth + 1, {
+                allowLoopbackForTests,
+                skipAnimatedProbe,
+              }),
+            };
+          }
         }
+        throw userError('Link is not a supported image (JPEG, PNG, WebP, or GIF).');
       }
-      if (depth < 1 && pageMeta?.images?.length > 0 && pageMeta.images[0] !== currentUrl) {
-        return fetchImageFromUrl(pageMeta.images[0], jobDir, depth + 1, {
-          allowLoopbackForTests,
-          skipAnimatedProbe,
-        });
+
+      if (!res.body) {
+        throw userError('Image link returned an empty file.');
       }
-    }
-    throw userError('Link is not a supported image (JPEG, PNG, WebP, or GIF).');
+    },
+    resolveDestPath: () => {
+      const finalExt = extFromMime || (urlExt === '.jpeg' ? '.jpg' : urlExt) || '.img';
+      return path.join(jobDir, `source${finalExt}`);
+    },
+  });
+
+  if (dl.earlyReturn) {
+    return dl.earlyReturn;
   }
 
-  const contentLength = Number(res.headers.get('content-length') || 0);
-  if (contentLength > MAX_FETCH_BYTES) {
-    res.body?.cancel?.().catch(() => {});
-    throw userError('Image is over the 15 MB limit.');
-  }
-
-  if (!res.body) {
-    throw userError('Image link returned an empty file.');
-  }
-
-  const finalExt = extFromMime || (urlExt === '.jpeg' ? '.jpg' : urlExt) || '.img';
-  const inputPath = path.join(jobDir, `source${finalExt}`);
-  const writer = fs.createWriteStream(inputPath);
-  let totalBytes = 0;
-
-  try {
-    for await (const chunk of res.body) {
-      totalBytes += chunk.byteLength;
-      if (totalBytes > MAX_FETCH_BYTES) {
-        throw userError('Image is over the 15 MB limit.');
-      }
-      if (!writer.write(chunk)) {
-        await new Promise((resolve, reject) => {
-          writer.once('drain', resolve);
-          writer.once('error', reject);
-        });
-      }
-    }
-    await new Promise((resolve, reject) => {
-      writer.end(resolve);
-      writer.once('error', reject);
-    });
-  } catch (err) {
-    res.body?.cancel?.().catch(() => {});
-    writer.destroy();
-    throw err;
-  }
-
-  const isAnimated = skipAnimatedProbe ? false : await isAnimatedMedia(inputPath, contentType);
-  return { inputPath, isAnimated, contentType };
+  const isAnimated = skipAnimatedProbe ? false : await isAnimatedMedia(dl.destPath, contentType);
+  return { inputPath: dl.destPath, isAnimated, contentType };
 }
 
 function buildAnimatedFilter(innerSize, crop, fps) {
@@ -502,6 +467,7 @@ export async function convertToStickerWebp(
         'ffmpeg',
         [
           '-y',
+          ...FFMPEG_THREAD_ARGS,
           ...FFMPEG_SAFE_INPUT_PROTOCOLS,
           '-i', inputPath,
           '-vf', baseFilter,
@@ -545,6 +511,7 @@ export async function convertToStickerWebp(
       'ffmpeg',
       [
         '-y',
+        ...FFMPEG_THREAD_ARGS,
         '-t', String(pass.duration),
         ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         '-i', inputPath,
@@ -721,6 +688,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
         'ffmpeg',
         [
           '-y',
+          ...FFMPEG_THREAD_ARGS,
           ...FFMPEG_SAFE_INPUT_PROTOCOLS,
           '-i', singleFrameWebp,
           '-frames:v', '1',
@@ -791,6 +759,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     const outputMp4 = path.join(jobDir, 'output.mp4');
     const encodeArgs = [
       '-y',
+      ...FFMPEG_THREAD_ARGS,
       ...FFMPEG_SAFE_INPUT_PROTOCOLS,
       '-f', 'concat',
       '-safe', '0',
@@ -821,6 +790,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
             'ffmpeg',
             [
               '-y',
+              ...FFMPEG_THREAD_ARGS,
               ...FFMPEG_SAFE_INPUT_PROTOCOLS,
               '-i', path.join(jobDir, item.webpFile),
               '-frames:v', '1',
@@ -830,7 +800,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
           );
         }
       };
-      await Promise.all(Array.from({ length: Math.min(4, extracted.length) }, () => frameWorker()));
+      await Promise.all(Array.from({ length: Math.min(2, extracted.length) }, () => frameWorker()));
       await fs.promises.writeFile(framesTxtPath, buildConcatManifest('png'));
       await run('ffmpeg', encodeArgs, STICKER_FFMPEG_TIMEOUT_MS);
     }
@@ -957,6 +927,7 @@ export async function convertToSoundStickerAudio(
       'ffmpeg',
       [
         '-y',
+        ...FFMPEG_THREAD_ARGS,
         ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         '-i', inputPath,
         '-t', String(maxDurationSec),

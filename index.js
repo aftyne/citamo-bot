@@ -1,4 +1,6 @@
 // index.js — Baileys socket + .c / .cs / .csc / .cdl / .chelp (.menu) router (see .agents/skills/whatsapp-baileys-architect)
+import fs from "node:fs";
+import path from "node:path";
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
@@ -23,6 +25,7 @@ import {
   isPinterestUrl,
   probeMediaInfo,
   redactUrlCredentials,
+  TEMP_ROOT,
   userError,
 } from "./downloader.js";
 import {
@@ -206,15 +209,17 @@ async function withJobSlot(fn) {
       throw userError("Bot is busy. Try again in a moment.");
     }
     await new Promise((resolve) => waitQueue.push(resolve));
+  } else {
+    activeJobs++;
   }
-  activeJobs++;
   try {
     return await fn();
   } finally {
-    activeJobs--;
     if (waitQueue.length > 0) {
       const next = waitQueue.shift();
       next();
+    } else {
+      activeJobs--;
     }
   }
 }
@@ -298,10 +303,7 @@ async function getReadySock(timeoutMs = 15_000) {
     }
     await new Promise((r) => setTimeout(r, 250));
   }
-  if (!activeSock) {
-    throw new Error("WhatsApp socket is disconnected");
-  }
-  return activeSock;
+  throw new Error("WhatsApp socket is disconnected");
 }
 
 async function sendSafe(jid, content, options) {
@@ -448,6 +450,54 @@ function extractPdfDocumentNode(unwrapped) {
 
 let reconnectAttempt = 0;
 let cachedWaVersion = null;
+let reconnectTimer = null;
+let heartbeatTimer = null;
+const HEARTBEAT_FILE = path.join(TEMP_ROOT, ".wa_heartbeat");
+const HEARTBEAT_INTERVAL_MS = 30_000;
+
+function touchHeartbeat() {
+  try {
+    fs.writeFileSync(HEARTBEAT_FILE, String(Date.now()));
+  } catch {}
+}
+
+function startHeartbeat() {
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  touchHeartbeat();
+  heartbeatTimer = setInterval(touchHeartbeat, HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer.unref?.();
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  try {
+    fs.unlinkSync(HEARTBEAT_FILE);
+  } catch {}
+}
+
+function scheduleReconnect(immediate = false) {
+  if (shuttingDown || reconnectTimer) return;
+  const delayMs = immediate
+    ? 0
+    : Math.min(RECONNECT_DELAY_MS * 2 ** reconnectAttempt, MAX_RECONNECT_DELAY_MS);
+  if (!immediate) {
+    reconnectAttempt += 1;
+    console.log(`Reconnecting in ${delayMs / 1000}s...`);
+  }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (shuttingDown) return;
+    startSock().catch((err) => {
+      console.error("Failed to start WhatsApp socket:", err?.message || err);
+      activeSock = null;
+      stopHeartbeat();
+      scheduleReconnect(false);
+    });
+  }, delayMs);
+}
 
 async function resolveWaVersion() {
   if (cachedWaVersion) return cachedWaVersion;
@@ -488,9 +538,12 @@ async function startSock() {
     if (connection === "open") {
       activeSock = sock;
       reconnectAttempt = 0;
+      startHeartbeat();
       console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .csc, .cscs, .cdl, .cpng, and .chelp");
     }
     if (connection === "close") {
+      activeSock = null;
+      stopHeartbeat();
       sock.ev.removeAllListeners();
       if (shuttingDown) return;
       const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
@@ -511,22 +564,15 @@ async function startSock() {
 
       if (statusCode === DisconnectReason.restartRequired) {
         console.log("Restart required by WhatsApp server. Reconnecting immediately...");
-        startSock().catch(console.error);
+        scheduleReconnect(true);
         return;
       }
 
       if (statusCode === 405) {
         cachedWaVersion = null;
       }
-      const delayMs = Math.min(
-        RECONNECT_DELAY_MS * 2 ** reconnectAttempt,
-        MAX_RECONNECT_DELAY_MS,
-      );
-      reconnectAttempt += 1;
-      console.log(
-        `Connection closed (code ${statusCode}). Reconnecting in ${delayMs / 1000}s...`,
-      );
-      setTimeout(() => startSock().catch(console.error), delayMs);
+      console.log(`Connection closed (code ${statusCode}).`);
+      scheduleReconnect(false);
     }
   });
 
@@ -1230,11 +1276,15 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       let audioMedia;
       try {
         await withJobSlot(async () => {
-          const [visualBuffer, downloadedAudio] = await Promise.all([
-            downloadMediaCapped(quotedTargetMsg, MAX_STICKER_BYTES, "Media is over the 15 MB sticker limit."),
-            downloadClipForSoundSticker(url, { maxDurationSec: Math.max(10, durationSec + 2), audioOnly: true }),
-          ]);
-          audioMedia = downloadedAudio;
+          const visualBuffer = await downloadMediaCapped(
+            quotedTargetMsg,
+            MAX_STICKER_BYTES,
+            "Media is over the 15 MB sticker limit.",
+          );
+          audioMedia = await downloadClipForSoundSticker(url, {
+            maxDurationSec: Math.max(10, durationSec + 2),
+            audioOnly: true,
+          });
           const result = await createSoundSticker({
             visualBuffer,
             visualMime: quotedVisual.mime,
@@ -1686,6 +1736,11 @@ let shuttingDown = false;
 function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+  stopHeartbeat();
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   console.log(`Received ${signal}. Closing WhatsApp socket cleanly...`);
   try {
     activeSock?.ws?.close();
@@ -1695,4 +1750,9 @@ function shutdown(signal) {
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
 
-startSock().catch(console.error);
+startSock().catch((err) => {
+  console.error("Initial WhatsApp startup failed:", err?.message || err);
+  activeSock = null;
+  stopHeartbeat();
+  scheduleReconnect(false);
+});

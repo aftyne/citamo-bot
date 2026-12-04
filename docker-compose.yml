@@ -30,6 +30,9 @@ services:
     mem_limit: 2g
     memswap_limit: 2g
 
+    environment:
+      - TMPDIR=/app/temp
+
     env_file:
       - path: .env
         required: false
@@ -37,8 +40,8 @@ services:
     volumes:
       # Persisted WhatsApp auth state (stored outside git working tree)
       - ./data/auth_info_baileys:/app/auth_info_baileys
-      # Optional secrets directory (drop cookies.txt here; writable so yt-dlp can save refreshed cookies)
-      - ./data/secrets:/run/secrets
+      # Optional secrets directory (drop cookies.txt here; read-only, copied per job into /app/temp)
+      - ./data/secrets:/run/secrets:ro
 
     # RAM-backed ephemeral scratch (zero VPS SSD wear; auto-wiped on restart/crash)
     tmpfs:
@@ -52,11 +55,11 @@ services:
         max-file: "3"
 
     healthcheck:
-      test: ["CMD-SHELL", "test -d /app/temp && test -w /app/auth_info_baileys"]
+      test: ["CMD-SHELL", "test -d /app/temp && test -w /app/auth_info_baileys && find /app/temp -maxdepth 1 -name .wa_heartbeat -mmin -2 | grep -q ."]
       interval: 60s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 90s
 
 networks:
   citamo_net:

@@ -38,6 +38,6 @@ USER node
 ENV NODE_ENV=production \
     HOME=/tmp \
     XDG_CACHE_HOME=/tmp/.cache \
-    TMPDIR=/tmp
+    TMPDIR=/app/temp
 
 CMD ["node", "index.js"]
