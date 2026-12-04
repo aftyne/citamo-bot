@@ -112,11 +112,63 @@ function rememberSentId(id) {
   }
 }
 
+/**
+ * Bounded Map with per-entry TTL expiration and oldest-entry eviction.
+ */
+export function createBoundedTtlMap({ maxSize, ttlMs, onExpire } = {}) {
+  const store = new Map();
+
+  function remove(key) {
+    const record = store.get(key);
+    if (!record) return false;
+    clearTimeout(record.timer);
+    return store.delete(key);
+  }
+
+  function set(key, value) {
+    remove(key);
+    if (store.size >= maxSize) {
+      const oldestKey = store.keys().next().value;
+      if (oldestKey !== undefined) remove(oldestKey);
+    }
+    const record = { value, timer: null };
+    record.timer = setTimeout(() => {
+      if (store.get(key) === record) {
+        store.delete(key);
+        onExpire?.(key, value);
+      }
+    }, ttlMs);
+    record.timer.unref?.();
+    store.set(key, record);
+    return value;
+  }
+
+  return {
+    get: (key) => store.get(key)?.value,
+    has: (key) => store.has(key),
+    set,
+    delete: remove,
+    clear: () => {
+      for (const record of store.values()) clearTimeout(record.timer);
+      store.clear();
+    },
+    get size() {
+      return store.size;
+    },
+  };
+}
+
 // Per-chat cooldown store for .chelp / .menu keyed by `remoteJid`
-const helpCooldowns = new Map();
+const helpCooldowns = createBoundedTtlMap({
+  maxSize: MAX_COOLDOWN_ENTRIES,
+  ttlMs: HELP_COOLDOWN_MS,
+});
 
 // Bounded per-sender cooldown store for heavy media/PDF commands
-const jobCooldowns = new Map();
+const jobCooldowns = createBoundedTtlMap({
+  maxSize: MAX_COOLDOWN_ENTRIES,
+  ttlMs: JOB_COOLDOWN_MS,
+});
 
 function checkJobRateLimit(senderJid) {
   const now = Date.now();
@@ -126,66 +178,21 @@ function checkJobRateLimit(senderJid) {
     entry.warned = true;
     return { limited: true, shouldWarn };
   }
-  if (entry?.timer) clearTimeout(entry.timer);
-  if (!entry && jobCooldowns.size >= MAX_COOLDOWN_ENTRIES) {
-    const oldestKey = jobCooldowns.keys().next().value;
-    const oldestEntry = jobCooldowns.get(oldestKey);
-    if (oldestEntry?.timer) clearTimeout(oldestEntry.timer);
-    jobCooldowns.delete(oldestKey);
-  }
-  const timer = setTimeout(() => {
-    const cur = jobCooldowns.get(senderJid);
-    if (cur && cur.at === now) jobCooldowns.delete(senderJid);
-  }, JOB_COOLDOWN_MS);
-  timer.unref?.();
-  jobCooldowns.set(senderJid, { at: now, warned: false, timer });
+  jobCooldowns.set(senderJid, { at: now, warned: false });
   return { limited: false, shouldWarn: false };
 }
 
 // Pending .cdl interactive menus keyed by `${remoteJid}_${senderJid}`
-const pendingCdlMenus = new Map();
-
-function setPendingCdlMenu(menuKey, data) {
-  const existing = pendingCdlMenus.get(menuKey);
-  if (existing?.timer) clearTimeout(existing.timer);
-  if (!existing && pendingCdlMenus.size >= MAX_PENDING_MENUS) {
-    const oldestKey = pendingCdlMenus.keys().next().value;
-    const oldest = pendingCdlMenus.get(oldestKey);
-    if (oldest?.timer) clearTimeout(oldest.timer);
-    pendingCdlMenus.delete(oldestKey);
-  }
-
-  const timer = setTimeout(() => {
-    pendingCdlMenus.delete(menuKey);
-  }, MENU_TTL_MS);
-  timer.unref?.();
-
-  pendingCdlMenus.set(menuKey, { ...data, timer });
-}
+const pendingCdlMenus = createBoundedTtlMap({
+  maxSize: MAX_PENDING_MENUS,
+  ttlMs: MENU_TTL_MS,
+});
 
 // Pending .cscs 2-step pairing prompts keyed by `${remoteJid}_${senderJid}`
-const pendingSoundStickers = new Map();
-
-function clearPendingSoundSticker(menuKey) {
-  const existing = pendingSoundStickers.get(menuKey);
-  if (existing?.timer) clearTimeout(existing.timer);
-  pendingSoundStickers.delete(menuKey);
-}
-
-function setPendingSoundSticker(menuKey, data) {
-  clearPendingSoundSticker(menuKey);
-  if (pendingSoundStickers.size >= MAX_PENDING_SOUND_STICKERS) {
-    const oldestKey = pendingSoundStickers.keys().next().value;
-    clearPendingSoundSticker(oldestKey);
-  }
-
-  const timer = setTimeout(() => {
-    pendingSoundStickers.delete(menuKey);
-  }, SOUND_STICKER_TTL_MS);
-  timer.unref?.();
-
-  pendingSoundStickers.set(menuKey, { ...data, timer });
-}
+const pendingSoundStickers = createBoundedTtlMap({
+  maxSize: MAX_PENDING_SOUND_STICKERS,
+  ttlMs: SOUND_STICKER_TTL_MS,
+});
 
 function formatDuration(seconds) {
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return "";
@@ -453,6 +460,34 @@ function extractPdfDocumentNode(unwrapped) {
   };
 }
 
+export function getQuotedContext(msg, content = extractMessageContent(msg?.message)) {
+  if (!content) return null;
+  const contextInfo =
+    content.extendedTextMessage?.contextInfo ||
+    content.imageMessage?.contextInfo ||
+    content.videoMessage?.contextInfo ||
+    content.documentMessage?.contextInfo ||
+    content.stickerMessage?.contextInfo;
+
+  if (!contextInfo?.quotedMessage) return null;
+
+  const quotedMessage = extractMessageContent(contextInfo.quotedMessage);
+  if (!quotedMessage) return null;
+
+  return {
+    contextInfo,
+    quotedMessage,
+    quotedTargetMsg: {
+      key: {
+        remoteJid: msg?.key?.remoteJid,
+        id: contextInfo.stanzaId,
+        participant: contextInfo.participant,
+      },
+      message: quotedMessage,
+    },
+  };
+}
+
 let reconnectAttempt = 0;
 let cachedWaVersion = null;
 let reconnectTimer = null;
@@ -610,7 +645,7 @@ async function startSock() {
       // Check 2-step .cscs pairing replies BEFORE dropping uncaptioned media messages
       if (pendingSoundStickers.has(menuKey)) {
         if (choice === "cancel" || choice === "batal") {
-          clearPendingSoundSticker(menuKey);
+          pendingSoundStickers.delete(menuKey);
           sendSafe(remoteJid, { text: "Sound sticker cancelled." }, { quoted: msg }).catch(() => {});
           continue;
         }
@@ -619,7 +654,7 @@ async function startSock() {
           if (entry.awaiting === "audio") {
             const incomingAudio = extractAudioMediaNode(content);
             if (incomingAudio) {
-              clearPendingSoundSticker(menuKey);
+              pendingSoundStickers.delete(menuKey);
               handleSoundStickerPair(msg, entry, {
                 targetMsg: { key: msg.key, message: content },
                 mediaInfo: incomingAudio,
@@ -629,7 +664,7 @@ async function startSock() {
           } else if (entry.awaiting === "visual") {
             const incomingVisual = extractStickerMediaNode(content);
             if (incomingVisual) {
-              clearPendingSoundSticker(menuKey);
+              pendingSoundStickers.delete(menuKey);
               handleSoundStickerPair(msg, entry, {
                 targetMsg: { key: msg.key, message: content },
                 mediaInfo: incomingVisual,
@@ -648,7 +683,6 @@ async function startSock() {
         (choice === "1" || choice === "2" || choice === "mp4" || choice === "mp3" || choice === "img")
       ) {
         const entry = pendingCdlMenus.get(menuKey);
-        clearTimeout(entry.timer);
         pendingCdlMenus.delete(menuKey);
 
         const format = choice === "1" || choice === "mp4" || choice === "img" ? "mp4" : "mp3";
@@ -663,19 +697,7 @@ async function startSock() {
         const now = Date.now();
         const existingHelp = helpCooldowns.get(remoteJid);
         if (existingHelp && now - existingHelp.at < HELP_COOLDOWN_MS) continue;
-        if (existingHelp?.timer) clearTimeout(existingHelp.timer);
-        if (!existingHelp && helpCooldowns.size >= MAX_COOLDOWN_ENTRIES) {
-          const oldestKey = helpCooldowns.keys().next().value;
-          const oldestHelp = helpCooldowns.get(oldestKey);
-          if (oldestHelp?.timer) clearTimeout(oldestHelp.timer);
-          helpCooldowns.delete(oldestKey);
-        }
-        const helpTimer = setTimeout(() => {
-          const cur = helpCooldowns.get(remoteJid);
-          if (cur && cur.at === now) helpCooldowns.delete(remoteJid);
-        }, HELP_COOLDOWN_MS);
-        helpTimer.unref?.();
-        helpCooldowns.set(remoteJid, { at: now, timer: helpTimer });
+        helpCooldowns.set(remoteJid, { at: now });
 
         console.log(`[.chelp] Sending help to ${remoteJid}`);
         sendSafe(remoteJid, { text: HELP_TEXT }, { quoted: msg }).catch((e) =>
@@ -786,7 +808,7 @@ async function handleCdlMenu(msg, menuKey, url) {
       `_Expires in 2 minutes._`;
 
     await sendSafe(jid, { text: menuText }, { quoted: msg });
-    setPendingCdlMenu(menuKey, {
+    pendingCdlMenus.set(menuKey, {
       url,
       title: info.title,
     });
@@ -915,25 +937,11 @@ async function handleStickerCommand(msg, content, { crop, url }) {
 
   // Case B: Replied / Tagged / Quoted media message
   if (!targetMsg) {
-    const contextInfo =
-      content.extendedTextMessage?.contextInfo ||
-      content.imageMessage?.contextInfo ||
-      content.videoMessage?.contextInfo ||
-      content.documentMessage?.contextInfo ||
-      content.stickerMessage?.contextInfo;
-
-    if (contextInfo?.quotedMessage) {
-      const unwrappedQuoted = extractMessageContent(contextInfo.quotedMessage);
-      mediaInfo = extractStickerMediaNode(unwrappedQuoted);
+    const quoted = getQuotedContext(msg, content);
+    if (quoted) {
+      mediaInfo = extractStickerMediaNode(quoted.quotedMessage);
       if (mediaInfo) {
-        targetMsg = {
-          key: {
-            remoteJid: jid,
-            id: contextInfo.stanzaId,
-            participant: contextInfo.participant,
-          },
-          message: unwrappedQuoted,
-        };
+        targetMsg = quoted.quotedTargetMsg;
       }
     }
   }
@@ -1026,26 +1034,9 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
   const directAudio = extractAudioMediaNode(content);
   const directTargetMsg = { key: msg.key, message: content };
 
-  const contextInfo =
-    content.extendedTextMessage?.contextInfo ||
-    content.imageMessage?.contextInfo ||
-    content.videoMessage?.contextInfo ||
-    content.documentMessage?.contextInfo ||
-    content.stickerMessage?.contextInfo;
-
-  const unwrappedQuoted = contextInfo?.quotedMessage
-    ? extractMessageContent(contextInfo.quotedMessage)
-    : null;
-  const quotedTargetMsg = unwrappedQuoted
-    ? {
-        key: {
-          remoteJid: jid,
-          id: contextInfo.stanzaId,
-          participant: contextInfo.participant,
-        },
-        message: unwrappedQuoted,
-      }
-    : null;
+  const quoted = getQuotedContext(msg, content);
+  const unwrappedQuoted = quoted?.quotedMessage ?? null;
+  const quotedTargetMsg = quoted?.quotedTargetMsg ?? null;
   const quotedVisual = extractStickerMediaNode(unwrappedQuoted);
   const quotedAudio = extractAudioMediaNode(unwrappedQuoted);
 
@@ -1053,7 +1044,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
     if (visualInfo.fileLength > MAX_STICKER_BYTES) {
       throw userError("Media is over the 15 MB sticker limit.");
     }
-    setPendingSoundSticker(menuKey, {
+    pendingSoundStickers.set(menuKey, {
       awaiting: "audio",
       visualTargetMsg,
       visualInfo,
@@ -1073,7 +1064,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
     if (audioInfo.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
       throw userError("Audio is over the 15 MB sound sticker limit.");
     }
-    setPendingSoundSticker(menuKey, {
+    pendingSoundStickers.set(menuKey, {
       awaiting: "visual",
       audioTargetMsg,
       audioInfo,
@@ -1122,73 +1113,38 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       return;
     }
 
-    // 2. Direct non-GIF video (extracts both animated sticker & sound)
-    if (directVisual && content.videoMessage && !content.videoMessage.gifPlayback) {
-      if (directVisual.fileLength > MAX_STICKER_BYTES) {
-        throw userError("Media is over the 15 MB sticker limit.");
-      }
-      await react("⏳").catch(() => {});
-      let noAudioFallback = false;
-      await withJobSlot(async () => {
-        const videoBuffer = await downloadMediaCapped(
-          directTargetMsg,
-          MAX_STICKER_BYTES,
-          "Media is over the 15 MB sticker limit.",
-        );
-        try {
-          const result = await createSoundSticker({
-            visualBuffer: videoBuffer,
-            visualMime: directVisual.mime,
-            visualIsAnimated: true,
-            sameVideoSource: true,
-            crop,
-            maxDurationSec: durationSec,
-          });
-          console.log(
-            `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB video sound sticker (${result.audioSeconds}s) to ${jid}`,
-          );
-          await sendSoundStickerSafe(jid, result, { quoted: msg });
-        } catch (err) {
-          if (err?.code === "NO_AUDIO") {
-            noAudioFallback = true;
-            return;
-          }
-          throw err;
-        }
-      });
-      if (noAudioFallback) {
-        await react("🔊").catch(() => {});
-        await promptForAudio(directTargetMsg, directVisual, "This video has no audio.\n\n");
-        return;
-      }
-      await react("✅").catch(() => {});
-      return;
-    }
+    // 2 & 3. Direct or quoted non-GIF video (extracts both animated sticker & sound)
+    const directVideoMatch = Boolean(directVisual && content.videoMessage && !content.videoMessage.gifPlayback);
+    const quotedVideoMatch = Boolean(
+      !directVisual && !url && quotedVisual && unwrappedQuoted?.videoMessage && !unwrappedQuoted.videoMessage.gifPlayback,
+    );
+    if (directVideoMatch || quotedVideoMatch) {
+      const videoTargetMsg = directVideoMatch ? directTargetMsg : quotedTargetMsg;
+      const videoInfo = directVideoMatch ? directVisual : quotedVisual;
+      const videoLabel = directVideoMatch ? "video" : "quoted video";
 
-    // 3. Quoted non-GIF video (no URL provided)
-    if (!directVisual && !url && quotedVisual && unwrappedQuoted?.videoMessage && !unwrappedQuoted.videoMessage.gifPlayback) {
-      if (quotedVisual.fileLength > MAX_STICKER_BYTES) {
+      if (videoInfo.fileLength > MAX_STICKER_BYTES) {
         throw userError("Media is over the 15 MB sticker limit.");
       }
       await react("⏳").catch(() => {});
       let noAudioFallback = false;
       await withJobSlot(async () => {
         const videoBuffer = await downloadMediaCapped(
-          quotedTargetMsg,
+          videoTargetMsg,
           MAX_STICKER_BYTES,
           "Media is over the 15 MB sticker limit.",
         );
         try {
           const result = await createSoundSticker({
             visualBuffer: videoBuffer,
-            visualMime: quotedVisual.mime,
+            visualMime: videoInfo.mime,
             visualIsAnimated: true,
             sameVideoSource: true,
             crop,
             maxDurationSec: durationSec,
           });
           console.log(
-            `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB quoted video sound sticker (${result.audioSeconds}s) to ${jid}`,
+            `[.cscs] Sending ${(result.stickerBuffer.length / 1024).toFixed(1)} KB ${videoLabel} sound sticker (${result.audioSeconds}s) to ${jid}`,
           );
           await sendSoundStickerSafe(jid, result, { quoted: msg });
         } catch (err) {
@@ -1201,7 +1157,7 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       });
       if (noAudioFallback) {
         await react("🔊").catch(() => {});
-        await promptForAudio(quotedTargetMsg, quotedVisual, "This video has no audio.\n\n");
+        await promptForAudio(videoTargetMsg, videoInfo, "This video has no audio.\n\n");
         return;
       }
       await react("✅").catch(() => {});
@@ -1464,17 +1420,8 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
   const jid = msg.key.remoteJid;
   const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
 
-  const contextInfo =
-    content.extendedTextMessage?.contextInfo ||
-    content.imageMessage?.contextInfo ||
-    content.videoMessage?.contextInfo ||
-    content.documentMessage?.contextInfo ||
-    content.stickerMessage?.contextInfo;
-
-  const unwrappedQuoted = contextInfo?.quotedMessage
-    ? extractMessageContent(contextInfo.quotedMessage)
-    : null;
-  const stickerNode = unwrappedQuoted?.stickerMessage;
+  const quoted = getQuotedContext(msg, content);
+  const stickerNode = quoted?.quotedMessage?.stickerMessage;
 
   if (!stickerNode) {
     await sendSafe(jid, { text: STICKER_TO_MEDIA_USAGE }, { quoted: msg }).catch(() => {});
@@ -1488,14 +1435,7 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
       throw userError("Sticker is over the 2 MB conversion limit.");
     }
 
-    const targetMsg = {
-      key: {
-        remoteJid: jid,
-        id: contextInfo.stanzaId,
-        participant: contextInfo.participant,
-      },
-      message: unwrappedQuoted,
-    };
+    const targetMsg = quoted.quotedTargetMsg;
 
     await withJobSlot(async () => {
       const stickerBuffer = await downloadMediaCapped(
@@ -1618,26 +1558,12 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
   }
 
   if (!targetMsg) {
-    const contextInfo =
-      content.extendedTextMessage?.contextInfo ||
-      content.imageMessage?.contextInfo ||
-      content.videoMessage?.contextInfo ||
-      content.documentMessage?.contextInfo ||
-      content.stickerMessage?.contextInfo;
-
-    if (contextInfo?.quotedMessage) {
-      const unwrappedQuoted = extractMessageContent(contextInfo.quotedMessage);
-      const quotedDoc = extractPdfDocumentNode(unwrappedQuoted);
+    const quoted = getQuotedContext(msg, content);
+    if (quoted) {
+      const quotedDoc = extractPdfDocumentNode(quoted.quotedMessage);
       if (quotedDoc) {
         docInfo = quotedDoc;
-        targetMsg = {
-          key: {
-            remoteJid: jid,
-            id: contextInfo.stanzaId,
-            participant: contextInfo.participant,
-          },
-          message: unwrappedQuoted,
-        };
+        targetMsg = quoted.quotedTargetMsg;
       }
     }
   }

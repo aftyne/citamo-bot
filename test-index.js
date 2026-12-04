@@ -1,7 +1,12 @@
 // test-index.js — unit tests for withJobSlot concurrency cap and downloadMediaCapped
 import assert from "node:assert/strict";
 import { PassThrough, Readable } from "node:stream";
-import { downloadMediaCapped, withJobSlot } from "./index.js";
+import {
+  createBoundedTtlMap,
+  downloadMediaCapped,
+  getQuotedContext,
+  withJobSlot,
+} from "./index.js";
 
 function deferred() {
   let resolve;
@@ -229,6 +234,88 @@ async function runTests() {
     );
     assert.equal(stalled.destroyed, true);
     console.log("✅ Index Test 7 passed: downloadMediaCapped acquisition & mid-stream timeouts");
+  }
+
+  // 8. createBoundedTtlMap enforces maxSize eviction, delete cancellation, and TTL expiry
+  {
+    const expired = [];
+    const map = createBoundedTtlMap({
+      maxSize: 2,
+      ttlMs: 30,
+      onExpire: (k, v) => expired.push([k, v]),
+    });
+
+    map.set("a", 1);
+    map.set("b", 2);
+    assert.equal(map.size, 2);
+
+    // Inserting a 3rd key evicts oldest ("a") and cancels its timer
+    map.set("c", 3);
+    assert.equal(map.has("a"), false);
+    assert.equal(map.get("b"), 2);
+    assert.equal(map.get("c"), 3);
+    assert.equal(map.size, 2);
+
+    // Overwriting "b" updates value cleanly without incrementing size; delete cancels timer
+    map.set("b", 20);
+    assert.equal(map.get("b"), 20);
+    assert.equal(map.size, 2);
+    assert.equal(map.delete("b"), true);
+    assert.equal(map.has("b"), false);
+
+    // Wait for "c" to expire via TTL; evicted "a" and deleted "b" must NOT fire onExpire
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(map.has("c"), false);
+    assert.equal(map.size, 0);
+    assert.deepEqual(expired, [["c", 3]]);
+    console.log("✅ Index Test 8 passed: createBoundedTtlMap eviction, cancel, & TTL expiry");
+  }
+
+  // 9. getQuotedContext extracts quoted message & target key uniformly across message types
+  {
+    const msgFromText = {
+      key: { remoteJid: "group@g.us" },
+      message: {
+        extendedTextMessage: {
+          text: ".csc",
+          contextInfo: {
+            stanzaId: "STANZA-1",
+            participant: "alice@s.whatsapp.net",
+            quotedMessage: { imageMessage: { mimetype: "image/jpeg" } },
+          },
+        },
+      },
+    };
+    const q1 = getQuotedContext(msgFromText);
+    assert.ok(q1);
+    assert.deepEqual(q1.quotedTargetMsg.key, {
+      remoteJid: "group@g.us",
+      id: "STANZA-1",
+      participant: "alice@s.whatsapp.net",
+    });
+    assert.ok(q1.quotedMessage.imageMessage);
+
+    const msgFromImg = {
+      key: { remoteJid: "bob@s.whatsapp.net" },
+      message: {
+        imageMessage: {
+          caption: ".cscs",
+          contextInfo: {
+            stanzaId: "STANZA-2",
+            participant: "bob@s.whatsapp.net",
+            quotedMessage: { audioMessage: { mimetype: "audio/ogg" } },
+          },
+        },
+      },
+    };
+    const q2 = getQuotedContext(msgFromImg);
+    assert.ok(q2);
+    assert.equal(q2.quotedTargetMsg.key.id, "STANZA-2");
+    assert.ok(q2.quotedMessage.audioMessage);
+
+    assert.equal(getQuotedContext({ key: { remoteJid: "x" }, message: { conversation: "hi" } }), null);
+    assert.equal(getQuotedContext(null), null);
+    console.log("✅ Index Test 9 passed: getQuotedContext extraction across message types");
   }
 }
 
