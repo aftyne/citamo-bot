@@ -23,12 +23,12 @@ services:
     pids_limit: 128
 
     # Resource caps tailored for 8 vCPU / 32 GB RAM VPS (~26 GB free):
-    # - Leaves >= 6 cores & >= 24 GB RAM untouched for websites & databases
-    # - Lower cpu_shares (256 vs default 1024) guarantees Nginx/apps/DBs win CPU contention
-    cpus: "2.0"
-    cpu_shares: 256
-    mem_limit: 2g
-    memswap_limit: 2g
+    # - Leaves >= 5 cores & >= 22 GB RAM untouched for websites, SSR, & databases
+    # - Low cpu_shares (128 vs default 1024) guarantees Hono/Next.js/Laravel/Nginx/DBs win CPU contention
+    cpus: "3.0"
+    cpu_shares: 128
+    mem_limit: 4g
+    memswap_limit: 4g
 
     environment:
       - TMPDIR=/app/temp
