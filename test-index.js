@@ -4,6 +4,7 @@ import { PassThrough, Readable } from "node:stream";
 import {
   createBoundedTtlMap,
   downloadMediaCapped,
+  extractStickerMediaNode,
   getQuotedContext,
   withJobSlot,
 } from "./index.js";
@@ -316,6 +317,73 @@ async function runTests() {
     assert.equal(getQuotedContext({ key: { remoteJid: "x" }, message: { conversation: "hi" } }), null);
     assert.equal(getQuotedContext(null), null);
     console.log("✅ Index Test 9 passed: getQuotedContext extraction across message types");
+  }
+
+  // 10. extractStickerMediaNode accepts image documents (PNG/WebP/GIF/JPEG) & ignores non-image docs
+  {
+    assert.deepEqual(
+      extractStickerMediaNode({
+        documentMessage: { mimetype: "image/png; charset=binary", fileName: "logo.png", fileLength: "1234" },
+      }),
+      { mime: "image/png", fileLength: 1234, isAnimated: null },
+    );
+    assert.deepEqual(
+      extractStickerMediaNode({
+        documentMessage: { mimetype: "image/webp", fileName: "anim.webp", fileLength: 2048 },
+      }),
+      { mime: "image/webp", fileLength: 2048, isAnimated: null },
+    );
+    assert.deepEqual(
+      extractStickerMediaNode({
+        documentMessage: { mimetype: "image/gif", fileName: "loop.gif", fileLength: 4096 },
+      }),
+      { mime: "image/gif", fileLength: 4096, isAnimated: true },
+    );
+    assert.deepEqual(
+      extractStickerMediaNode({
+        documentMessage: { mimetype: "image/jpg", fileName: "photo.jpg", fileLength: 512 },
+      }),
+      { mime: "image/jpeg", fileLength: 512, isAnimated: null },
+    );
+    assert.deepEqual(
+      extractStickerMediaNode({
+        documentMessage: { mimetype: "application/octet-stream", fileName: "transparent.PNG", fileLength: 999 },
+      }),
+      { mime: "image/png", fileLength: 999, isAnimated: null },
+    );
+
+    assert.equal(
+      extractStickerMediaNode({
+        documentMessage: { mimetype: "application/pdf", fileName: "file.pdf", fileLength: 1000 },
+      }),
+      null,
+    );
+    assert.equal(
+      extractStickerMediaNode({
+        documentMessage: { mimetype: "audio/mpeg", fileName: "song.mp3", fileLength: 1000 },
+      }),
+      null,
+    );
+    assert.equal(
+      extractStickerMediaNode({
+        documentMessage: { mimetype: "application/zip", fileName: "archive.zip", fileLength: 1000 },
+      }),
+      null,
+    );
+
+    assert.deepEqual(
+      extractStickerMediaNode({ imageMessage: { mimetype: "image/jpeg", fileLength: 100 } }),
+      { mime: "image/jpeg", fileLength: 100, isAnimated: null },
+    );
+    assert.deepEqual(
+      extractStickerMediaNode({ videoMessage: { mimetype: "video/mp4", fileLength: 200 } }),
+      { mime: "video/mp4", fileLength: 200, isAnimated: true },
+    );
+    assert.deepEqual(
+      extractStickerMediaNode({ stickerMessage: { mimetype: "image/webp", fileLength: 300, isAnimated: true } }),
+      { mime: "image/webp", fileLength: 300, isAnimated: true },
+    );
+    console.log("✅ Index Test 10 passed: extractStickerMediaNode document image & regression checks");
   }
 }
 

@@ -401,11 +401,14 @@ function buildAnimatedFilter(innerSize, crop, fps) {
 export async function convertToStickerWebp(
   inputPath,
   outputPath,
-  { isAnimated = false, crop = false, maxDurationSec = 6 } = {},
+  { isAnimated = false, crop = false, maxDurationSec = 6, rawRgbaSize = null } = {},
 ) {
   const baseFilter = crop ? CROP_FILTER : FIT_FILTER;
 
   if (!isAnimated) {
+    const inputArgs = rawRgbaSize
+      ? ['-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${rawRgbaSize.width}x${rawRgbaSize.height}`, '-i', inputPath]
+      : ['-i', inputPath];
     const qualities = [80, 55, 35, 15];
     for (const q of qualities) {
       await run(
@@ -414,7 +417,7 @@ export async function convertToStickerWebp(
           '-y',
           ...FFMPEG_THREAD_ARGS,
           ...FFMPEG_SAFE_INPUT_PROTOCOLS,
-          '-i', inputPath,
+          ...inputArgs,
           '-vf', baseFilter,
           '-vframes', '1',
           '-c:v', 'libwebp',
@@ -525,8 +528,226 @@ export async function addStickerExif(
 }
 
 /**
+ * Parse `.csc` order-independent arguments: optional `crop`, optional `nobg`, and URL.
+ */
+export function parseStickerArgs(tokens = []) {
+  let crop = false;
+  let removeBg = false;
+  let url = null;
+
+  for (const token of tokens) {
+    const lower = token.toLowerCase();
+    if (lower === 'crop') {
+      crop = true;
+    } else if (lower === 'nobg') {
+      removeBg = true;
+    } else if (!url && /^https?:\/\//i.test(token)) {
+      url = token;
+    }
+  }
+
+  return { crop, removeBg, url };
+}
+
+/**
+ * Remove a uniform solid background in-place on an RGBA buffer via edge-connected flood-fill,
+ * leaving interior pixels matching the border color untouched and feathering 1px edges.
+ */
+export function removeSolidBackgroundRgba(rgba, width, height) {
+  const pixelCount = width * height;
+  if (!rgba || rgba.length < pixelCount * 4 || width < 1 || height < 1) {
+    throw userError('Unsupported or unreadable media file.');
+  }
+
+  // Keep existing transparency intact (for example a PNG sent as a Document)
+  let semiTransparentCount = 0;
+  for (let i = 3; i < pixelCount * 4; i += 4) {
+    if (rgba[i] < 250) semiTransparentCount += 1;
+  }
+  if (semiTransparentCount / pixelCount >= 0.01) {
+    return { skippedAlreadyTransparent: true, removedRatio: 0 };
+  }
+
+  const borderIndices = [];
+  for (let x = 0; x < width; x++) {
+    borderIndices.push(x);
+    if (height > 1) borderIndices.push((height - 1) * width + x);
+  }
+  for (let y = 1; y < height - 1; y++) {
+    borderIndices.push(y * width);
+    if (width > 1) borderIndices.push(y * width + (width - 1));
+  }
+
+  // Bucket border pixels into 4-bit quantized RGB bins to locate the dominant background color
+  const buckets = new Map();
+  let topBucket = null;
+  for (let i = 0; i < borderIndices.length; i++) {
+    const p = borderIndices[i] * 4;
+    const r = rgba[p];
+    const g = rgba[p + 1];
+    const b = rgba[p + 2];
+    const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+    let entry = buckets.get(key);
+    if (!entry) {
+      entry = { count: 0, sumR: 0, sumG: 0, sumB: 0 };
+      buckets.set(key, entry);
+    }
+    entry.count += 1;
+    entry.sumR += r;
+    entry.sumG += g;
+    entry.sumB += b;
+    if (!topBucket || entry.count > topBucket.count) {
+      topBucket = entry;
+    }
+  }
+
+  const modeR = topBucket.sumR / topBucket.count;
+  const modeG = topBucket.sumG / topBucket.count;
+  const modeB = topBucket.sumB / topBucket.count;
+
+  const REFINE_TOL_SQ = 36 * 36;
+  let refCount = 0;
+  let refSumR = 0;
+  let refSumG = 0;
+  let refSumB = 0;
+  for (let i = 0; i < borderIndices.length; i++) {
+    const p = borderIndices[i] * 4;
+    const dr = rgba[p] - modeR;
+    const dg = rgba[p + 1] - modeG;
+    const db = rgba[p + 2] - modeB;
+    if (dr * dr + dg * dg + db * db <= REFINE_TOL_SQ) {
+      refCount += 1;
+      refSumR += rgba[p];
+      refSumG += rgba[p + 1];
+      refSumB += rgba[p + 2];
+    }
+  }
+
+  const bgR = refCount > 0 ? refSumR / refCount : modeR;
+  const bgG = refCount > 0 ? refSumG / refCount : modeG;
+  const bgB = refCount > 0 ? refSumB / refCount : modeB;
+
+  const HARD_TOL = 42;
+  const HARD_TOL_SQ = HARD_TOL * HARD_TOL;
+  const SOFT_TOL = 72;
+  const SOFT_TOL_SQ = SOFT_TOL * SOFT_TOL;
+
+  let borderMatches = 0;
+  for (let i = 0; i < borderIndices.length; i++) {
+    const p = borderIndices[i] * 4;
+    const dr = rgba[p] - bgR;
+    const dg = rgba[p + 1] - bgG;
+    const db = rgba[p + 2] - bgB;
+    if (dr * dr + dg * dg + db * db <= HARD_TOL_SQ) {
+      borderMatches += 1;
+    }
+  }
+  const borderMatchRatio = borderMatches / borderIndices.length;
+
+  const corners = [
+    0,
+    width - 1,
+    (height - 1) * width,
+    (height - 1) * width + (width - 1),
+  ];
+  let cornerMatches = 0;
+  for (const idx of corners) {
+    const p = idx * 4;
+    const dr = rgba[p] - bgR;
+    const dg = rgba[p + 1] - bgG;
+    const db = rgba[p + 2] - bgB;
+    if (dr * dr + dg * dg + db * db <= HARD_TOL_SQ) {
+      cornerMatches += 1;
+    }
+  }
+
+  if (borderMatchRatio < 0.60 || cornerMatches < 2) {
+    throw userError(
+      'Could not detect a solid background. Use a plain background or send a transparent PNG as a document.',
+    );
+  }
+
+  const visited = new Uint8Array(pixelCount);
+  const queue = new Int32Array(pixelCount);
+  let head = 0;
+  let tail = 0;
+
+  const tryEnqueue = (idx) => {
+    if (visited[idx]) return;
+    const p = idx * 4;
+    const dr = rgba[p] - bgR;
+    const dg = rgba[p + 1] - bgG;
+    const db = rgba[p + 2] - bgB;
+    if (dr * dr + dg * dg + db * db <= HARD_TOL_SQ) {
+      visited[idx] = 1;
+      queue[tail++] = idx;
+    }
+  };
+
+  for (let i = 0; i < borderIndices.length; i++) {
+    tryEnqueue(borderIndices[i]);
+  }
+
+  let removedCount = 0;
+  while (head < tail) {
+    const idx = queue[head++];
+    rgba[idx * 4 + 3] = 0;
+    removedCount += 1;
+
+    const x = idx % width;
+    const y = (idx - x) / width;
+    if (x > 0) tryEnqueue(idx - 1);
+    if (x + 1 < width) tryEnqueue(idx + 1);
+    if (y > 0) tryEnqueue(idx - width);
+    if (y + 1 < height) tryEnqueue(idx + width);
+  }
+
+  const removedRatio = removedCount / pixelCount;
+  if (removedRatio > 0.995) {
+    throw userError('Image is a single solid color, so removing the background left nothing.');
+  }
+  if (removedRatio < 0.01) {
+    throw userError(
+      'Could not detect a solid background. Use a plain background or send a transparent PNG as a document.',
+    );
+  }
+
+  // 1px soft edge feathering on remaining pixels bordering removed background
+  for (let y = 0; y < height; y++) {
+    const rowOffset = y * width;
+    for (let x = 0; x < width; x++) {
+      const idx = rowOffset + x;
+      if (visited[idx] || rgba[idx * 4 + 3] === 0) continue;
+      const touchesRemoved =
+        (x > 0 && visited[idx - 1]) ||
+        (x + 1 < width && visited[idx + 1]) ||
+        (y > 0 && visited[idx - width]) ||
+        (y + 1 < height && visited[idx + width]);
+      if (!touchesRemoved) continue;
+
+      const p = idx * 4;
+      const dr = rgba[p] - bgR;
+      const dg = rgba[p + 1] - bgG;
+      const db = rgba[p + 2] - bgB;
+      const distSq = dr * dr + dg * dg + db * db;
+      if (distSq < SOFT_TOL_SQ) {
+        const dist = Math.sqrt(distSq);
+        const factor = Math.max(0, Math.min(1, (dist - HARD_TOL) / (SOFT_TOL - HARD_TOL)));
+        rgba[p + 3] = Math.round(rgba[p + 3] * factor);
+      }
+    }
+  }
+
+  return {
+    skippedAlreadyTransparent: false,
+    removedRatio,
+    bgColor: [Math.round(bgR), Math.round(bgG), Math.round(bgB)],
+  };
+}
+
+/**
  * Full sticker job pipeline with guaranteed `./temp/sticker_<jobId>/` cleanup.
- * Accepts either `{ buffer, mime, ext, isAnimated, crop }` or `{ url, crop }`.
+ * Accepts either `{ buffer, mime, ext, isAnimated, crop, removeBg }` or `{ url, crop, removeBg }`.
  * @returns {Promise<Buffer>} Final WebP sticker buffer with WhatsApp EXIF
  */
 export async function createSticker({
@@ -536,6 +757,7 @@ export async function createSticker({
   isAnimated = null,
   url = null,
   crop = false,
+  removeBg = false,
   packName = 'Citamo Bot',
   author = 'citamo-bot',
 } = {}) {
@@ -545,25 +767,81 @@ export async function createSticker({
   try {
     let inputPath;
     let animated = isAnimated === true;
+    let probe;
 
     if (buffer) {
       const normMime = (mime || '').split(';')[0].trim().toLowerCase();
       const safeExt = ext || ALLOWED_IMAGE_MIMES.get(normMime) || (normMime.startsWith('video/') ? '.mp4' : '.bin');
       inputPath = path.join(jobDir, `input${safeExt}`);
       await fs.promises.writeFile(inputPath, buffer);
-      const probe = await probeStickerMedia(inputPath, normMime);
+      probe = await probeStickerMedia(inputPath, normMime);
       if (!animated) animated = probe.isAnimated;
     } else if (url) {
       const fetched = await fetchImageFromUrl(url, jobDir, 0);
       inputPath = fetched.inputPath;
-      const probe = await probeStickerMedia(inputPath, fetched.contentType);
+      probe = await probeStickerMedia(inputPath, fetched.contentType);
       animated = probe.isAnimated;
     } else {
       throw userError('Send an image, GIF, or image link.');
     }
 
     const outputPath = path.join(jobDir, 'sticker.webp');
-    await convertToStickerWebp(inputPath, outputPath, { isAnimated: animated, crop });
+    if (removeBg) {
+      if (animated) {
+        throw userError('`nobg` only works on static images.');
+      }
+
+      let targetW;
+      let targetH;
+      let decodeFilter;
+      if (crop) {
+        targetW = 512;
+        targetH = 512;
+        decodeFilter = CROP_FILTER;
+      } else {
+        const scale = Math.min(512 / probe.width, 512 / probe.height);
+        targetW = Math.max(1, Math.min(512, Math.round(probe.width * scale)));
+        targetH = Math.max(1, Math.min(512, Math.round(probe.height * scale)));
+        decodeFilter = `scale=${targetW}:${targetH},format=rgba`;
+      }
+
+      const rawInPath = path.join(jobDir, 'nobg_in.rgba');
+      await run(
+        'ffmpeg',
+        [
+          '-y',
+          ...FFMPEG_THREAD_ARGS,
+          ...FFMPEG_SAFE_INPUT_PROTOCOLS,
+          '-i', inputPath,
+          '-vf', decodeFilter,
+          '-vframes', '1',
+          '-f', 'rawvideo',
+          '-pix_fmt', 'rgba',
+          rawInPath,
+        ],
+        STICKER_FFMPEG_TIMEOUT_MS,
+      );
+
+      const rgba = await fs.promises.readFile(rawInPath);
+      if (rgba.length !== targetW * targetH * 4) {
+        throw userError('Unsupported or unreadable media file.');
+      }
+
+      const bgRes = removeSolidBackgroundRgba(rgba, targetW, targetH);
+      if (!bgRes.skippedAlreadyTransparent) {
+        const rawOutPath = path.join(jobDir, 'nobg_out.rgba');
+        await fs.promises.writeFile(rawOutPath, rgba);
+        await convertToStickerWebp(rawOutPath, outputPath, {
+          isAnimated: false,
+          crop,
+          rawRgbaSize: { width: targetW, height: targetH },
+        });
+      } else {
+        await convertToStickerWebp(inputPath, outputPath, { isAnimated: false, crop });
+      }
+    } else {
+      await convertToStickerWebp(inputPath, outputPath, { isAnimated: animated, crop });
+    }
 
     const rawWebp = await fs.promises.readFile(outputPath);
     const finalBuffer = await addStickerExif(rawWebp, { packName, author });

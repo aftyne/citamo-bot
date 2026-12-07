@@ -36,6 +36,7 @@ import {
   convertStickerToMedia,
   installSoundStickerProtoPatch,
   parseSoundStickerArgs,
+  parseStickerArgs,
   SOUND_STICKER_AUDIO,
   MAX_STICKER_CONVERT_BYTES,
   MAX_SOUND_STICKER_AUDIO_BYTES,
@@ -63,7 +64,7 @@ const C_USAGE = "Usage: `.c <url>` to download an HD video or carousel.";
 const CS_USAGE =
   "Usage: `.cs <url>` to download a Status-ready HD video (auto-splits over 60s).";
 const STICKER_USAGE =
-  "Usage: Reply to or caption an image/GIF with `.csc`, or send `.csc <url>`. Add `crop` for a square crop.";
+  "Usage: Reply to or caption an image, GIF, or image document with `.csc`, or send `.csc <url>`. Optional: `crop` (square), `nobg` (remove plain background).";
 const SOUND_STICKER_USAGE =
   "Usage: Reply to or caption a video with `.cscs`, or send `.cscs <url>`. For image + audio, reply to either with `.cscs`. Optional: `crop`, `1-10s` (default 6s).";
 const STICKER_TO_MEDIA_USAGE =
@@ -81,7 +82,7 @@ const HELP_TEXT = `*Citamo Bot commands*
 \`.cdl mp4 <url>\` / \`.cdl mp3 <url>\`: Direct download
 
 *Stickers* _(reply, caption, or URL)_
-\`.csc [crop] [url]\`: Static or animated sticker
+\`.csc [crop] [nobg] [url]\`: Static or animated sticker
 \`.cscs [crop] [1-10s] [url]\`: Sticker with sound (default 6s)
 \`.cimg\`: Sticker to PNG _(reply)_
 \`.cvid\` / \`.cgif\`: Animated sticker to MP4 or GIF _(reply)_
@@ -414,10 +415,25 @@ function extractAudioMediaNode(unwrapped) {
   return null;
 }
 
+const STICKER_DOC_MIME_MAP = {
+  "image/png": "image/png",
+  "image/webp": "image/webp",
+  "image/gif": "image/gif",
+  "image/jpeg": "image/jpeg",
+  "image/jpg": "image/jpeg",
+};
+const STICKER_DOC_EXT_MIME_MAP = {
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+};
+
 /**
  * Inspect an unwrapped message payload and return sticker-compatible media info if present.
  */
-function extractStickerMediaNode(unwrapped) {
+export function extractStickerMediaNode(unwrapped) {
   if (!unwrapped) return null;
   if (unwrapped.imageMessage) {
     return {
@@ -439,6 +455,20 @@ function extractStickerMediaNode(unwrapped) {
       fileLength: Number(unwrapped.stickerMessage.fileLength || 0),
       isAnimated: unwrapped.stickerMessage.isAnimated ? true : null,
     };
+  }
+  if (unwrapped.documentMessage) {
+    const doc = unwrapped.documentMessage;
+    const rawMime = (doc.mimetype || "").split(";")[0].trim().toLowerCase();
+    const extMatch = (doc.fileName || "").match(/\.(png|webp|gif|jpe?g)$/i);
+    const extMime = extMatch ? STICKER_DOC_EXT_MIME_MAP[extMatch[1].toLowerCase()] : null;
+    const allowedMime = STICKER_DOC_MIME_MAP[rawMime] || extMime;
+    if (allowedMime) {
+      return {
+        mime: allowedMime,
+        fileLength: Number(doc.fileLength || 0),
+        isAnimated: allowedMime === "image/gif" ? true : null,
+      };
+    }
   }
   return null;
 }
@@ -738,10 +768,8 @@ async function startSock() {
         }
         handleStatusCommand(msg, url).catch((e) => console.error("Handler error:", e));
       } else if (cmd === ".csc") {
-        const args = tokens.slice(1);
-        const crop = args.some((t) => t.toLowerCase() === "crop");
-        const url = args.find((t) => /^https?:\/\//i.test(t)) || null;
-        handleStickerCommand(msg, content, { crop, url }).catch((e) =>
+        const { crop, removeBg, url } = parseStickerArgs(tokens.slice(1));
+        handleStickerCommand(msg, content, { crop, removeBg, url }).catch((e) =>
           console.error("Sticker handler error:", e),
         );
       } else if (cmd === ".cscs") {
@@ -923,7 +951,7 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "", preResol
   }
 }
 
-async function handleStickerCommand(msg, content, { crop, url }) {
+async function handleStickerCommand(msg, content, { crop, removeBg = false, url }) {
   const jid = msg.key.remoteJid;
   const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
 
@@ -971,13 +999,14 @@ async function handleStickerCommand(msg, content, { crop, url }) {
           mime: mediaInfo.mime,
           isAnimated: mediaInfo.isAnimated,
           crop,
+          removeBg,
         });
       } else {
-        stickerBuffer = await createSticker({ url, crop });
+        stickerBuffer = await createSticker({ url, crop, removeBg });
       }
 
       console.log(
-        `[.csc] Sending ${(stickerBuffer.length / 1024).toFixed(1)} KB sticker (crop=${crop}) to ${jid}`,
+        `[.csc] Sending ${(stickerBuffer.length / 1024).toFixed(1)} KB sticker (crop=${crop}, nobg=${removeBg}) to ${jid}`,
       );
       await sendSafe(jid, { sticker: stickerBuffer }, { quoted: msg });
     });
