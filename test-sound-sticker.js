@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { proto } from "@whiskeysockets/baileys";
+import webp from "node-webpmux";
 import protobuf from "protobufjs/minimal.js";
 import { TEMP_ROOT } from "./downloader.js";
 import {
@@ -37,13 +38,20 @@ function dumpWireFields(buf) {
   return fields;
 }
 
-function execFilePromise(cmd, args) {
+async function execFilePromise(cmd, args) {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { windowsHide: true }, (err, stdout, stderr) => {
       if (err) reject(err);
       else resolve({ stdout, stderr });
     });
   });
+}
+
+async function getWebpDurationSec(webpBuffer) {
+  const img = new webp.Image();
+  await img.load(webpBuffer);
+  if (!img.hasAnim || !img.anim?.frames?.length) return 0;
+  return img.anim.frames.reduce((sum, f) => sum + Number(f.delay || 0), 0) / 1000;
 }
 
 async function runTests() {
@@ -218,7 +226,23 @@ async function runTests() {
       durationSec: 1,
     });
 
-    for (const bad of ["0", "0s", "11", "15s", "-3", "-3s", "3.5s"]) {
+    assert.deepEqual(parseSoundStickerArgs(["11"]), {
+      crop: false,
+      url: null,
+      durationSec: 10,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["15s"]), {
+      crop: false,
+      url: null,
+      durationSec: 10,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["999s", "crop"]), {
+      crop: true,
+      url: null,
+      durationSec: 10,
+    });
+
+    for (const bad of ["0", "0s", "-3", "-3s", "3.5s"]) {
       assert.throws(
         () => parseSoundStickerArgs([bad]),
         (err) => err?.isUserSafe === true && /1 to 10 seconds/i.test(err.message),
@@ -226,7 +250,7 @@ async function runTests() {
       );
     }
 
-    console.log("✅ Test 2b passed: parseSoundStickerArgs defaults & 1-10s validation");
+    console.log("✅ Test 2b passed: parseSoundStickerArgs defaults, >10s clamping, & <=0 validation");
   }
 
   // 3. Optional live ffmpeg test (skips gracefully if ffmpeg is absent on local PATH)
@@ -294,8 +318,9 @@ async function runTests() {
           (err) => err?.isUserSafe === true && err?.code === "NO_AUDIO",
         );
 
-        // Extended 12s sources: default 6s vs opt-in 10s + dense noise 500 KB fallback
+        // Extended 12s & 8s sources: default 6s vs opt-in 10s, source-length clamping, & dense noise fallback
         const longVidPath = path.join(tmpDir, "long_with_audio.mp4");
+        const eightSecVidPath = path.join(tmpDir, "eight_sec_motion.mp4");
         const staticPngPath = path.join(tmpDir, "static.png");
         const longAudioPath = path.join(tmpDir, "long_audio.mp3");
         const denseNoisePath = path.join(tmpDir, "dense_noise.mp4");
@@ -307,6 +332,14 @@ async function runTests() {
           "-c:v", "libx264", "-pix_fmt", "yuv420p",
           "-c:a", "aac",
           longVidPath,
+        ]);
+        await execFilePromise("ffmpeg", [
+          "-y",
+          "-f", "lavfi", "-i", "testsrc2=s=512x512:r=15:d=8",
+          "-f", "lavfi", "-i", "sine=frequency=480:duration=8",
+          "-c:v", "libx264", "-pix_fmt", "yuv420p",
+          "-c:a", "aac",
+          eightSecVidPath,
         ]);
         await execFilePromise("ffmpeg", [
           "-y",
@@ -330,6 +363,7 @@ async function runTests() {
         ]);
 
         const longVid = await fs.promises.readFile(longVidPath);
+        const eightSecVid = await fs.promises.readFile(eightSecVidPath);
         const staticPng = await fs.promises.readFile(staticPngPath);
         const longAudio = await fs.promises.readFile(longAudioPath);
         const denseNoise = await fs.promises.readFile(denseNoisePath);
@@ -361,6 +395,29 @@ async function runTests() {
         assert.equal(tenVidRes.isAnimated, true);
         assert.ok(tenVidRes.stickerBuffer.length <= 500 * 1024);
 
+        const eightWithTenRes = await createSoundSticker({
+          visualBuffer: eightSecVid,
+          visualMime: "video/mp4",
+          sameVideoSource: true,
+          maxDurationSec: 10,
+        });
+        assert.equal(eightWithTenRes.audioSeconds, 8);
+        assert.ok(eightWithTenRes.stickerBuffer.length <= 500 * 1024);
+        assert.ok((await getWebpDurationSec(eightWithTenRes.stickerBuffer)) >= 7.5);
+        console.log(
+          `[Test 3] 8s motion sticker size=${(eightWithTenRes.stickerBuffer.length / 1024).toFixed(1)}KB`,
+        );
+
+        const eightWithFifteenRes = await createSoundSticker({
+          visualBuffer: eightSecVid,
+          visualMime: "video/mp4",
+          sameVideoSource: true,
+          maxDurationSec: 15,
+        });
+        assert.equal(eightWithFifteenRes.audioSeconds, 8);
+        assert.ok(eightWithFifteenRes.stickerBuffer.length <= 500 * 1024);
+        assert.ok((await getWebpDurationSec(eightWithFifteenRes.stickerBuffer)) >= 7.5);
+
         const tenImgRes = await createSoundSticker({
           visualBuffer: staticPng,
           visualMime: "image/png",
@@ -371,6 +428,16 @@ async function runTests() {
         assert.equal(tenImgRes.audioSeconds, 10);
         assert.equal(tenImgRes.isAnimated, false);
 
+        const fifteenImgRes = await createSoundSticker({
+          visualBuffer: staticPng,
+          visualMime: "image/png",
+          audioBuffer: longAudio,
+          audioMime: "audio/mpeg",
+          maxDurationSec: 15,
+        });
+        assert.equal(fifteenImgRes.audioSeconds, 10);
+        assert.equal(fifteenImgRes.isAnimated, false);
+
         const denseRes = await createSoundSticker({
           visualBuffer: denseNoise,
           visualMime: "video/mp4",
@@ -379,20 +446,25 @@ async function runTests() {
         });
         assert.equal(denseRes.audioSeconds, 10);
         assert.ok(denseRes.stickerBuffer.length <= 500 * 1024);
-
-        await assert.rejects(
-          () =>
-            createSoundSticker({
-              visualBuffer: staticPng,
-              visualMime: "image/png",
-              audioBuffer: longAudio,
-              audioMime: "audio/mpeg",
-              maxDurationSec: 15,
-            }),
-          (err) => err?.isUserSafe === true && /1 to 10 seconds/i.test(err.message),
+        console.log(
+          `[Test 3] 12s dense noise (10s req) sticker size=${(denseRes.stickerBuffer.length / 1024).toFixed(1)}KB`,
         );
 
-        console.log("✅ Test 3 passed: live ffmpeg sound sticker creation, 6s default, 10s opt-in, & dense noise fallback");
+        for (const badDur of [0, -2]) {
+          await assert.rejects(
+            () =>
+              createSoundSticker({
+                visualBuffer: staticPng,
+                visualMime: "image/png",
+                audioBuffer: longAudio,
+                audioMime: "audio/mpeg",
+                maxDurationSec: badDur,
+              }),
+            (err) => err?.isUserSafe === true && /1 to 10 seconds/i.test(err.message),
+          );
+        }
+
+        console.log("✅ Test 3 passed: live ffmpeg sound sticker creation, source-length clamping, >10s cap, & dense noise fallback");
       } finally {
         await fs.promises.rm(tmpDir, { recursive: true, force: true });
       }

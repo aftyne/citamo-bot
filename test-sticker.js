@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import webp from "node-webpmux";
 import { TEMP_ROOT } from "./downloader.js";
 import {
   createSticker,
@@ -248,7 +249,29 @@ async function runTests() {
         (err) => err?.isUserSafe === true && /solid background/i.test(err.message),
       );
 
-      console.log("✅ Sticker Test 3 passed: live ffmpeg PNG transparency, JPEG nobg, animated reject, & busy-bg reject");
+      // 3f: Transparent animated GIF preserves alpha channel (hqdn3d denoise skipped when hasAlpha=true)
+      const transGifPath = path.join(tmpDir, "anim_trans.gif");
+      await execFilePromise("ffmpeg", [
+        "-y",
+        "-f", "lavfi", "-i", "color=c=0x00000000:s=200x200:r=5:d=1,format=rgba",
+        "-f", "lavfi", "-i", "color=c=green:s=80x80:r=5:d=1,format=rgba",
+        "-filter_complex", "[0][1]overlay=x='60+n*5':y=60:shortest=1,split[s0][s1];[s0]palettegen=reserve_transparent=1[p];[s1][p]paletteuse=alpha_threshold=128",
+        "-loop", "0",
+        transGifPath,
+      ]);
+      const transGif = await fs.promises.readFile(transGifPath);
+      const transAnimWebp = await createSticker({ buffer: transGif, mime: "image/gif" });
+      assert.ok(transAnimWebp.length <= 500 * 1024);
+      const animImg = new webp.Image();
+      await animImg.load(transAnimWebp);
+      assert.equal(animImg.hasAnim, true);
+      const frame0Path = path.join(tmpDir, "anim_trans_f0.webp");
+      await animImg._demuxFrame(frame0Path, animImg.anim.frames[0]);
+      const decodedAnimTrans = await decodeWebpToRgba(await fs.promises.readFile(frame0Path), tmpDir, "out_anim_trans");
+      assert.ok(pixelAlphaAt(decodedAnimTrans, 512, 10, 10) < 10);
+      assert.ok(pixelAlphaAt(decodedAnimTrans, 512, 256, 256) > 240);
+
+      console.log("✅ Sticker Test 3 passed: live ffmpeg PNG/GIF transparency, JPEG nobg, animated reject, & busy-bg reject");
     } finally {
       await fs.promises.rm(tmpDir, { recursive: true, force: true });
       const afterDirs = new Set(fs.existsSync(TEMP_ROOT) ? fs.readdirSync(TEMP_ROOT) : []);
