@@ -18,16 +18,22 @@ import makeWASocket, {
 import pino from "pino";
 import qrcode from "qrcode-terminal";
 import {
+  MAX_CLIP_INPUT_BYTES,
+  buildClipCaption,
+  clipLocalVideo,
+  downloadAndClipUrl,
   downloadVideo,
   downloadAndOptimizeForStatus,
   downloadAudioMp3,
   downloadClipForSoundSticker,
   isPinterestUrl,
   killActiveChildren,
+  parseClipArgs,
   probeMediaInfo,
   redactUrlCredentials,
   TEMP_ROOT,
   userError,
+  withJobDir,
 } from "./downloader.js";
 import {
   assertValidWhatsAppMediaTarget,
@@ -50,19 +56,23 @@ const MAX_STICKER_BYTES = 15 * 1024 * 1024;
 const MAX_CONCURRENT_JOBS = 2;
 const MAX_QUEUED_JOBS = 10;
 const MAX_PENDING_MENUS = 100;
+const MAX_PENDING_CLIPS = 100;
 const MAX_PENDING_SOUND_STICKERS = 100;
 const JOB_COOLDOWN_MS = 5_000;
 const MAX_COOLDOWN_ENTRIES = 500;
 const RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
 const MENU_TTL_MS = 120_000; // 2-minute TTL for .cdl interactive selection menus
+const CLIP_TTL_MS = 120_000; // 2-minute TTL for .cclip interactive range prompts
 const SOUND_STICKER_TTL_MS = 120_000; // 2-minute TTL for .cscs 2-step pairing prompts
 const HELP_COOLDOWN_MS = 10_000; // 10-second per-chat cooldown for .chelp / .menu
 const MAX_SENT_IDS = 200;
-const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl"]);
+const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc"]);
 const C_USAGE = "Usage: `.c <url>` to download an HD video or carousel.";
 const CS_USAGE =
   "Usage: `.cs <url>` to download a Status-ready HD video (auto-splits over 60s).";
+const CLIP_USAGE =
+  "Usage: Reply to or caption a video with `.cclip 0:10-0:30` (or `.cc`), or send `.cclip 0:10-0:30 <url>`. Omit times for a prompt.";
 const STICKER_USAGE =
   "Usage: Reply to or caption an image, GIF, or image document with `.csc`, or send `.csc <url>`. Optional: `crop` (square), `nobg` (remove plain background).";
 const SOUND_STICKER_USAGE =
@@ -78,6 +88,7 @@ const HELP_TEXT = `*Citamo Bot commands*
 *Video & audio*
 \`.c <url>\`: HD video or photo carousel
 \`.cs <url>\`: Status HD video (auto-splits over 60s)
+\`.cclip [range] [url]\` (\`.cc\`): Clip a video (reply, caption, or URL)
 \`.cdl <url>\`: Pick MP4 or MP3
 \`.cdl mp4 <url>\` / \`.cdl mp3 <url>\`: Direct download
 
@@ -189,6 +200,12 @@ const pendingCdlMenus = createBoundedTtlMap({
   ttlMs: MENU_TTL_MS,
 });
 
+// Pending .cclip interactive range prompts keyed by `${remoteJid}_${senderJid}`
+const pendingClips = createBoundedTtlMap({
+  maxSize: MAX_PENDING_CLIPS,
+  ttlMs: CLIP_TTL_MS,
+});
+
 // Pending .cscs 2-step pairing prompts keyed by `${remoteJid}_${senderJid}`
 const pendingSoundStickers = createBoundedTtlMap({
   maxSize: MAX_PENDING_SOUND_STICKERS,
@@ -293,6 +310,116 @@ export async function downloadMediaCapped(
     return Buffer.concat(chunks);
   } catch (err) {
     stream?.destroy();
+    if (timedOut) {
+      throw userError("Media download timed out. Resend the file and try again.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const MEDIA_FILE_DOWNLOAD_TIMEOUT_MS = 60_000;
+
+export async function downloadMediaToFileCapped(
+  targetMsg,
+  destPath,
+  maxBytes,
+  limitMsg,
+  {
+    getSock = getReadySock,
+    downloadStream = downloadMediaMessage,
+    timeoutMs = MEDIA_FILE_DOWNLOAD_TIMEOUT_MS,
+  } = {},
+) {
+  assertValidWhatsAppMediaTarget(targetMsg);
+  const sock = await getSock();
+
+  let stream = null;
+  let outStream = null;
+  let timedOut = false;
+  let timer;
+
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const timeoutErr = userError("Media download timed out. Resend the file and try again.");
+      stream?.destroy(timeoutErr);
+      outStream?.destroy(timeoutErr);
+      reject(timeoutErr);
+    }, timeoutMs);
+  });
+
+  try {
+    stream = await Promise.race([
+      downloadStream(
+        targetMsg,
+        "stream",
+        {},
+        { logger, reuploadRequest: sock.updateMediaMessage },
+      ),
+      timeoutPromise,
+    ]);
+    if (timedOut) {
+      stream?.destroy();
+      throw userError("Media download timed out. Resend the file and try again.");
+    }
+
+    outStream = fs.createWriteStream(destPath);
+    let totalBytes = 0;
+    for await (const chunk of stream) {
+      if (timedOut) {
+        throw userError("Media download timed out. Resend the file and try again.");
+      }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        stream.destroy();
+        throw userError(limitMsg);
+      }
+      if (!outStream.write(buf)) {
+        await new Promise((resolve, reject) => {
+          const cleanupListeners = () => {
+            outStream.off("drain", onDrain);
+            outStream.off("error", onError);
+            outStream.off("close", onClose);
+          };
+          const onDrain = () => {
+            cleanupListeners();
+            resolve();
+          };
+          const onError = (e) => {
+            cleanupListeners();
+            reject(e);
+          };
+          const onClose = () => {
+            cleanupListeners();
+            reject(new Error("Write stream closed"));
+          };
+          outStream.once("drain", onDrain);
+          outStream.once("error", onError);
+          outStream.once("close", onClose);
+        });
+      }
+    }
+
+    await new Promise((resolve, reject) => {
+      outStream.once("finish", resolve);
+      outStream.once("error", reject);
+      outStream.end();
+    });
+    return totalBytes;
+  } catch (err) {
+    stream?.destroy();
+    if (outStream) {
+      if (!outStream.closed) {
+        await new Promise((resolve) => {
+          outStream.once("close", resolve);
+          outStream.destroy();
+        });
+      }
+      await fs.promises.rm(destPath, { force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
+    }
     if (timedOut) {
       throw userError("Media download timed out. Resend the file and try again.");
     }
@@ -490,6 +617,55 @@ function extractPdfDocumentNode(unwrapped) {
   };
 }
 
+const CLIP_DOC_EXT_MAP = new Map([
+  [".mp4", "video/mp4"],
+  [".mov", "video/quicktime"],
+  [".mkv", "video/x-matroska"],
+  [".webm", "video/webm"],
+  [".m4v", "video/x-m4v"],
+  [".avi", "video/x-msvideo"],
+  [".3gp", "video/3gpp"],
+]);
+
+/**
+ * Inspect an unwrapped message payload and return clip-compatible video metadata (rejecting GIFs).
+ */
+export function extractClipVideoNode(unwrapped) {
+  if (!unwrapped) return null;
+  if (unwrapped.videoMessage) {
+    if (unwrapped.videoMessage.gifPlayback) {
+      return {
+        kind: "gif",
+        fileLength: Number(unwrapped.videoMessage.fileLength || 0),
+      };
+    }
+    return {
+      kind: "video",
+      mime: unwrapped.videoMessage.mimetype || "video/mp4",
+      fileLength: Number(unwrapped.videoMessage.fileLength || 0),
+      seconds: Number(unwrapped.videoMessage.seconds || 0),
+      ext: ".mp4",
+    };
+  }
+  if (unwrapped.documentMessage) {
+    const doc = unwrapped.documentMessage;
+    const rawMime = (doc.mimetype || "").split(";")[0].trim().toLowerCase();
+    const fileName = doc.fileName || "";
+    const extMatch = fileName.match(/\.(mp4|mov|mkv|webm|m4v|avi|3gp)$/i);
+    const ext = extMatch ? `.${extMatch[1].toLowerCase()}` : null;
+    if (rawMime.startsWith("video/") || ext) {
+      return {
+        kind: "video",
+        mime: rawMime.startsWith("video/") ? rawMime : CLIP_DOC_EXT_MAP.get(ext) || "video/mp4",
+        fileLength: Number(doc.fileLength || 0),
+        seconds: 0,
+        ext: ext || ".mp4",
+      };
+    }
+  }
+  return null;
+}
+
 export function getQuotedContext(msg, content = extractMessageContent(msg?.message)) {
   if (!content) return null;
   const contextInfo =
@@ -609,7 +785,7 @@ async function startSock() {
       activeSock = sock;
       reconnectAttempt = 0;
       startHeartbeat();
-      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .csc, .cscs, .cdl, .cpng, and .chelp");
+      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .cclip, .csc, .cscs, .cdl, .cpng, and .chelp");
     }
     if (connection === "close") {
       activeSock = null;
@@ -722,6 +898,37 @@ async function startSock() {
         continue;
       }
 
+      // Check if user is replying to an active .cclip range prompt
+      if (pendingClips.has(menuKey)) {
+        if (choice === "cancel" || choice === "batal") {
+          pendingClips.delete(menuKey);
+          sendSafe(remoteJid, { text: "Clip cancelled." }, { quoted: msg }).catch(() => {});
+          continue;
+        }
+        if (!trimmed.startsWith(".")) {
+          try {
+            const parsed = parseClipArgs(trimmed.split(/\s+/), { allowUrl: false });
+            if (parsed.hasRange) {
+              const entry = pendingClips.get(menuKey);
+              pendingClips.delete(menuKey);
+              executeClipJob(msg, entry, parsed).catch((e) =>
+                console.error(".cclip prompt error:", e),
+              );
+              continue;
+            }
+          } catch (err) {
+            if (err?.code === "INVALID_RANGE_ORDER") {
+              sendSafe(
+                remoteJid,
+                { text: formatUserError(err, "Clip failed", "End time must be after start time.") },
+                { quoted: msg },
+              ).catch(() => {});
+              continue;
+            }
+          }
+        }
+      }
+
       // Check for .chelp or .menu command (with 10s per-chat cooldown)
       if (choice === ".chelp" || choice === ".menu") {
         const now = Date.now();
@@ -784,6 +991,10 @@ async function startSock() {
       } else if (cmd === ".cpng") {
         handlePdfToPngCommand(msg, content, tokens.slice(1)).catch((e) =>
           console.error(".cpng handler error:", e),
+        );
+      } else if (cmd === ".cclip" || cmd === ".cc") {
+        handleClipCommand(msg, content, menuKey, tokens.slice(1)).catch((e) =>
+          console.error(`${cmd} handler error:`, e),
         );
       } else if (cmd === ".cdl") {
         const arg1 = tokens[1];
@@ -1685,6 +1896,196 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
     ).catch(() => {});
   } finally {
     if (result?.cleanup) await result.cleanup();
+  }
+}
+
+async function handleClipCommand(msg, content, menuKey, rawArgs = []) {
+  const jid = msg.key.remoteJid;
+  const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
+
+  let parsed;
+  try {
+    parsed = parseClipArgs(rawArgs);
+  } catch (err) {
+    console.error("Command .cclip args failed:", err.message);
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      { text: formatUserError(err, "Clip failed", "Invalid time range. Examples: `0:10-0:30`, `0:10 +20s`, or `0:10-`.") },
+      { quoted: msg },
+    ).catch(() => {});
+    return;
+  }
+
+  // Resolve input source in priority order: direct attached video > quoted/replied video > URL
+  let targetMsg = null;
+  let videoInfo = extractClipVideoNode(content);
+  if (videoInfo) {
+    targetMsg = { key: msg.key, message: content };
+  }
+
+  if (!targetMsg) {
+    const quoted = getQuotedContext(msg, content);
+    if (quoted) {
+      const quotedInfo = extractClipVideoNode(quoted.quotedMessage);
+      if (quotedInfo) {
+        videoInfo = quotedInfo;
+        targetMsg = quoted.quotedTargetMsg;
+      }
+    }
+  }
+
+  if (videoInfo?.kind === "gif") {
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      { text: "Clip failed: GIFs cannot be clipped. Send a regular video or link." },
+      { quoted: msg },
+    ).catch(() => {});
+    return;
+  }
+
+  if (!targetMsg && !parsed.url) {
+    await sendSafe(jid, { text: CLIP_USAGE }, { quoted: msg }).catch(() => {});
+    return;
+  }
+
+  if (!parsed.hasRange) {
+    try {
+      if (targetMsg) {
+        if (videoInfo.fileLength > MAX_CLIP_INPUT_BYTES) {
+          throw userError("Video is over the 50 MB clip limit.");
+        }
+        pendingClips.set(menuKey, {
+          source: "media",
+          targetMsg,
+          mediaInfo: videoInfo,
+        });
+        await sendSafe(
+          jid,
+          {
+            text:
+              `*Video*${formatDuration(videoInfo.seconds)}\n\n` +
+              `Reply with a time range (e.g. \`0:10-0:30\`, \`0:10 +20s\`, or \`0:10-\`).\n` +
+              `_Reply \`cancel\` to stop. Expires in 2 minutes._`,
+          },
+          { quoted: msg },
+        );
+        return;
+      }
+
+      await react("🔍").catch(() => {});
+      const info = await withJobSlot(() => probeMediaInfo(parsed.url));
+      if (info.isCarousel) {
+        throw userError("Only video links can be clipped.");
+      }
+      pendingClips.set(menuKey, {
+        source: "url",
+        url: parsed.url,
+      });
+      await sendSafe(
+        jid,
+        {
+          text:
+            `*${info.title}*${formatDuration(info.duration)}\n\n` +
+            `Reply with a time range (e.g. \`0:10-0:30\`, \`0:10 +20s\`, or \`0:10-\`).\n` +
+            `_Reply \`cancel\` to stop. Expires in 2 minutes._`,
+        },
+        { quoted: msg },
+      );
+      return;
+    } catch (err) {
+      console.error("Command .cclip prompt failed:", err.message);
+      await react("❌").catch(() => {});
+      await sendSafe(
+        jid,
+        { text: formatUserError(err, "Clip failed", "Clip failed. Check the video or link and try again.") },
+        { quoted: msg },
+      ).catch(() => {});
+      return;
+    }
+  }
+
+  const sourceSpec = targetMsg
+    ? { source: "media", targetMsg, mediaInfo: videoInfo }
+    : { source: "url", url: parsed.url };
+
+  return executeClipJob(msg, sourceSpec, parsed);
+}
+
+async function executeClipJob(msg, sourceSpec, range) {
+  const jid = msg.key.remoteJid;
+  const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
+
+  await react("⏳").catch(() => {});
+  let media;
+  let earlyCleanup = null;
+  try {
+    await withJobSlot(async () => {
+      if (sourceSpec.source === "media") {
+        if (sourceSpec.mediaInfo.fileLength > MAX_CLIP_INPUT_BYTES) {
+          throw userError("Video is over the 50 MB clip limit.");
+        }
+        await withJobDir("clip", async (jobDir, cleanup) => {
+          earlyCleanup = cleanup;
+          const rawPath = path.join(jobDir, `input${sourceSpec.mediaInfo.ext || ".mp4"}`);
+          await downloadMediaToFileCapped(
+            sourceSpec.targetMsg,
+            rawPath,
+            MAX_CLIP_INPUT_BYTES,
+            "Video is over the 50 MB clip limit.",
+          );
+          media = await clipLocalVideo(rawPath, range, {
+            existingJobDir: jobDir,
+            existingCleanup: cleanup,
+          });
+          earlyCleanup = null;
+        });
+      } else {
+        media = await downloadAndClipUrl(sourceSpec.url, range);
+      }
+
+      const asDocument = media.sizeInMB > INLINE_LIMIT_MB;
+      const caption = buildClipCaption({
+        startSec: media.startSec,
+        endSec: media.endSec,
+        cappedAtMax: media.cappedAtMax,
+        asDocument,
+      });
+
+      console.log(
+        `[.cclip] Sending ${media.sizeInMB.toFixed(1)} MB clip (${caption}) to ${jid}`,
+      );
+      const payload = asDocument
+        ? {
+            document: { url: media.filePath },
+            mimetype: "video/mp4",
+            fileName: "clip.mp4",
+            caption,
+          }
+        : {
+            video: { url: media.filePath },
+            mimetype: "video/mp4",
+            caption,
+          };
+      await sendSafe(jid, payload, { quoted: msg });
+    });
+
+    await react("✅").catch(() => {});
+  } catch (err) {
+    console.error("Command .cclip failed:", err.message);
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      { text: formatUserError(err, "Clip failed", "Clip failed. Check the video or link and try again.") },
+      { quoted: msg },
+    ).catch(() => {});
+  } finally {
+    if (media?.cleanup) {
+      await media.cleanup();
+    } else if (earlyCleanup) {
+      await earlyCleanup().catch(() => {});
+    }
   }
 }
 

@@ -1,9 +1,14 @@
 // test-index.js — unit tests for withJobSlot concurrency cap and downloadMediaCapped
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
+import { TEMP_ROOT } from "./downloader.js";
 import {
   createBoundedTtlMap,
   downloadMediaCapped,
+  downloadMediaToFileCapped,
+  extractClipVideoNode,
   extractStickerMediaNode,
   getQuotedContext,
   withJobSlot,
@@ -384,6 +389,92 @@ async function runTests() {
       { mime: "image/webp", fileLength: 300, isAnimated: true },
     );
     console.log("✅ Index Test 10 passed: extractStickerMediaNode document image & regression checks");
+  }
+
+  // 11. extractClipVideoNode accepts regular videos & video docs, rejects GIFs & non-videos
+  {
+    assert.deepEqual(
+      extractClipVideoNode({ videoMessage: { mimetype: "video/mp4", fileLength: 5000, seconds: 12 } }),
+      { kind: "video", mime: "video/mp4", fileLength: 5000, seconds: 12, ext: ".mp4" },
+    );
+    assert.deepEqual(
+      extractClipVideoNode({ videoMessage: { mimetype: "video/mp4", fileLength: 2000, gifPlayback: true } }),
+      { kind: "gif", fileLength: 2000 },
+    );
+    assert.deepEqual(
+      extractClipVideoNode({
+        documentMessage: { mimetype: "video/quicktime", fileName: "clip.mov", fileLength: "8000" },
+      }),
+      { kind: "video", mime: "video/quicktime", fileLength: 8000, seconds: 0, ext: ".mov" },
+    );
+    assert.deepEqual(
+      extractClipVideoNode({
+        documentMessage: { mimetype: "application/octet-stream", fileName: "movie.MKV", fileLength: 9000 },
+      }),
+      { kind: "video", mime: "video/x-matroska", fileLength: 9000, seconds: 0, ext: ".mkv" },
+    );
+    assert.equal(
+      extractClipVideoNode({
+        documentMessage: { mimetype: "application/pdf", fileName: "doc.pdf", fileLength: 1000 },
+      }),
+      null,
+    );
+    assert.equal(
+      extractClipVideoNode({ imageMessage: { mimetype: "image/jpeg", fileLength: 1000 } }),
+      null,
+    );
+    console.log("✅ Index Test 11 passed: extractClipVideoNode video/doc/GIF checks");
+  }
+
+  // 12. downloadMediaToFileCapped blocks untrusted targets, streams to disk, and cleans up on oversize
+  {
+    const badTarget = {
+      message: { videoMessage: { url: "http://127.0.0.1/evil.mp4" } },
+    };
+    const badPath = path.join(TEMP_ROOT, "test_bad_clip.mp4");
+    await assert.rejects(
+      () =>
+        downloadMediaToFileCapped(badTarget, badPath, 100, "Too large.", {
+          getSock: async () => ({ updateMediaMessage: () => {} }),
+          downloadStream: async () => Readable.from([Buffer.from("x")]),
+        }),
+      (err) => err?.isUserSafe === true && /untrusted WhatsApp media/i.test(err.message),
+    );
+    assert.equal(fs.existsSync(badPath), false);
+
+    const validTarget = {
+      message: { videoMessage: { url: "https://mmg.whatsapp.net/v/t62.7161-24/video" } },
+    };
+    const mockGetSock = async () => ({ updateMediaMessage: () => {} });
+
+    const okPath = path.join(TEMP_ROOT, "test_ok_clip.mp4");
+    try {
+      const bytes = await downloadMediaToFileCapped(validTarget, okPath, 20, "Too large.", {
+        getSock: mockGetSock,
+        downloadStream: async () => Readable.from([Buffer.from("hello "), Buffer.from("video")]),
+      });
+      assert.equal(bytes, 11);
+      assert.equal(fs.readFileSync(okPath, "utf8"), "hello video");
+    } finally {
+      fs.rmSync(okPath, { force: true });
+    }
+
+    const overPath = path.join(TEMP_ROOT, "test_over_clip.mp4");
+    let capturedStream;
+    await assert.rejects(
+      () =>
+        downloadMediaToFileCapped(validTarget, overPath, 10, "Over 10 bytes.", {
+          getSock: mockGetSock,
+          downloadStream: async () => {
+            capturedStream = Readable.from([Buffer.alloc(6, 1), Buffer.alloc(6, 2)]);
+            return capturedStream;
+          },
+        }),
+      (err) => err?.isUserSafe === true && err.message === "Over 10 bytes.",
+    );
+    assert.equal(capturedStream.destroyed, true);
+    assert.equal(fs.existsSync(overPath), false);
+    console.log("✅ Index Test 12 passed: downloadMediaToFileCapped streaming, cap, & cleanup");
   }
 }
 

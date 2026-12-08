@@ -20,7 +20,19 @@ export {
   killActiveChildren,
   probeCodecs,
   run,
+  withJobDir,
 } from "./lib/process-runner.js";
+
+export {
+  MAX_CLIP_DURATION_SEC,
+  MAX_CLIP_INPUT_BYTES,
+  buildClipCaption,
+  clipLocalVideo,
+  downloadAndClipUrl,
+  formatClipTimestamp,
+  parseClipArgs,
+  resolveClipWindow,
+} from "./lib/clip.js";
 
 export {
   extractTikTokPhotoCarousel,
