@@ -5,17 +5,68 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { assertSafePublicUrl, TEMP_ROOT } from "./downloader.js";
+import zlib from "node:zlib";
+import { PDFDocument } from "pdf-lib";
+import { assertSafePublicUrl, run, TEMP_ROOT } from "./downloader.js";
 import {
   assertPdfMagicBytes,
+  buildMergedPdf,
+  buildPdfSummaryCaption,
   convertPdfToPngs,
   fetchPdfFromUrl,
+  MAX_CPDF_FILES,
   MAX_PDF_BYTES,
   PDF_RENDER_DPI,
   parsePdfArgs,
+  parsePdfBuildArgs,
   parsePdfInfo,
+  parsePdfSessionReply,
   resolvePageRange,
+  sanitizePdfOutputName,
 } from "./pdf.js";
+
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc ^= buf[i];
+    for (let j = 0; j < 8; j++) {
+      crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body), 0);
+  return Buffer.concat([len, body, crc]);
+}
+
+function makeTestPng(width = 2, height = 2) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const row = Buffer.alloc(1 + width * 4, 255);
+  row[0] = 0; // filter none
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", zlib.deflateSync(raw)),
+    makePngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+// Valid minimal 1x1 baseline JPEG
+const TEST_JPEG_1X1 = Buffer.from(
+  "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=",
+  "base64",
+);
 
 function runTests() {
   return (async () => {
@@ -205,6 +256,257 @@ function runTests() {
           await res.cleanup();
         }
         console.log("✅ Test 5 passed: live pdftoppm conversion");
+      }
+    }
+
+    // 6. parsePdfBuildArgs, parsePdfSessionReply, sanitizePdfOutputName, buildPdfSummaryCaption
+    {
+      assert.deepEqual(parsePdfBuildArgs([]), {
+        action: "start_or_add",
+        layout: null,
+        customName: "",
+      });
+      assert.deepEqual(parsePdfBuildArgs(["FIT", "My", "Scan.pdf"]), {
+        action: "start_or_add",
+        layout: "fit",
+        customName: "My Scan",
+      });
+      assert.deepEqual(parsePdfBuildArgs(["done", "original", "Invoice.pdf"]), {
+        action: "done",
+        layout: "fit",
+        customName: "Invoice",
+      });
+      assert.deepEqual(parsePdfBuildArgs(["a4"]), {
+        action: "start_or_add",
+        layout: "a4",
+        customName: "",
+      });
+      assert.equal(parsePdfBuildArgs(["undo"]).action, "undo");
+      assert.equal(parsePdfBuildArgs(["status"]).action, "status");
+      assert.equal(parsePdfBuildArgs(["batal"]).action, "cancel");
+
+      assert.throws(
+        () => parsePdfBuildArgs(["https://example.com/a.pdf"]),
+        (err) => err?.isUserSafe === true && /Links are not supported/i.test(err.message),
+      );
+
+      assert.deepEqual(parsePdfSessionReply("cancel"), { kind: "cancel" });
+      assert.deepEqual(parsePdfSessionReply("batal"), { kind: "cancel" });
+      assert.deepEqual(parsePdfSessionReply("undo"), { kind: "undo" });
+      assert.deepEqual(parsePdfSessionReply("status"), { kind: "status" });
+      assert.deepEqual(parsePdfSessionReply("done"), {
+        kind: "done",
+        layout: null,
+        customName: "",
+      });
+      assert.deepEqual(parsePdfSessionReply("done fit Tax Return.pdf"), {
+        kind: "done",
+        layout: "fit",
+        customName: "Tax Return",
+      });
+      assert.equal(parsePdfSessionReply("done with this conversation and moving on to another topic today please").kind, "ignore");
+      assert.equal(parsePdfSessionReply("hello everyone").kind, "ignore");
+
+      assert.equal(sanitizePdfOutputName("../evil/../../report.pdf", "fallback"), "report.pdf");
+      assert.equal(sanitizePdfOutputName("", "notes.pdf"), "notes.pdf");
+      assert.equal(sanitizePdfOutputName("...", "..."), "document.pdf");
+
+      assert.equal(
+        buildPdfSummaryCaption({ pageCount: 3, imageCount: 3, pdfCount: 0, bytes: 2048 }),
+        "Created PDF (3 pages, 2 KB)",
+      );
+      assert.equal(
+        buildPdfSummaryCaption({ pageCount: 5, imageCount: 0, pdfCount: 2, bytes: 1024 }),
+        "Merged 2 PDFs (5 pages, 1 KB)",
+      );
+      assert.equal(
+        buildPdfSummaryCaption({ pageCount: 4, imageCount: 2, pdfCount: 1, bytes: 1024 }),
+        "Combined 1 PDF + 2 images (4 pages, 1 KB)",
+      );
+      console.log("✅ Test 6 passed: .cpdf arg/reply parsers, filename sanitizer, & captions");
+    }
+
+    // 7. buildMergedPdf pure-JS tests (images->PDF A4 & fit, PDF merge, mixed, rejections, cleanup)
+    {
+      const portraitPng = makeTestPng(100, 200);
+      const landscapePng = makeTestPng(200, 100);
+
+      // A4 portrait vs landscape orientation
+      const a4Res = await buildMergedPdf({
+        items: [
+          { kind: "image", buffer: portraitPng, fileName: "p.png" },
+          { kind: "image", buffer: landscapePng, fileName: "l.png" },
+        ],
+        layout: "a4",
+      });
+      try {
+        const doc = await PDFDocument.load(fs.readFileSync(a4Res.filePath));
+        assert.equal(doc.getPageCount(), 2);
+        const s0 = doc.getPage(0).getSize();
+        const s1 = doc.getPage(1).getSize();
+        assert.ok(Math.abs(s0.width - 595.28) < 1 && Math.abs(s0.height - 841.89) < 1);
+        assert.ok(Math.abs(s1.width - 841.89) < 1 && Math.abs(s1.height - 595.28) < 1);
+        assert.equal(a4Res.fileName, "p.pdf");
+      } finally {
+        await a4Res.cleanup();
+      }
+
+      // Fit layout matches image exact size
+      const fitRes = await buildMergedPdf({
+        items: [{ kind: "image", buffer: landscapePng, fileName: "fit.png" }],
+        layout: "fit",
+      });
+      try {
+        const doc = await PDFDocument.load(fs.readFileSync(fitRes.filePath));
+        const s0 = doc.getPage(0).getSize();
+        assert.equal(s0.width, 200);
+        assert.equal(s0.height, 100);
+      } finally {
+        await fitRes.cleanup();
+      }
+
+      // Merge 2 PDFs
+      const pdfA = await PDFDocument.create();
+      pdfA.addPage([200, 200]);
+      const pdfB = await PDFDocument.create();
+      pdfB.addPage([300, 300]);
+      pdfB.addPage([300, 300]);
+      const pdfABuf = Buffer.from(await pdfA.save());
+      const pdfBBuf = Buffer.from(await pdfB.save());
+
+      const mergeRes = await buildMergedPdf({
+        items: [
+          { kind: "pdf", buffer: pdfABuf, fileName: "first_doc.pdf" },
+          { kind: "pdf", buffer: pdfBBuf, fileName: "second_doc.pdf" },
+        ],
+      });
+      try {
+        assert.equal(mergeRes.pageCount, 3);
+        assert.equal(mergeRes.pdfCount, 2);
+        assert.equal(mergeRes.imageCount, 0);
+        assert.equal(mergeRes.fileName, "first_doc.pdf");
+        const loaded = await PDFDocument.load(fs.readFileSync(mergeRes.filePath));
+        assert.equal(loaded.getPageCount(), 3);
+      } finally {
+        await mergeRes.cleanup();
+      }
+
+      // Mixed batch (PNG + 2-page PDF + JPEG) with custom name
+      const mixedRes = await buildMergedPdf({
+        items: [
+          { kind: "image", buffer: portraitPng, fileName: "img1.png" },
+          { kind: "pdf", buffer: pdfBBuf, fileName: "middle.pdf" },
+          { kind: "image", buffer: TEST_JPEG_1X1, fileName: "img2.jpg" },
+        ],
+        customName: "My Report",
+      });
+      try {
+        assert.equal(mixedRes.pageCount, 4);
+        assert.equal(mixedRes.imageCount, 2);
+        assert.equal(mixedRes.pdfCount, 1);
+        assert.equal(mixedRes.fileName, "My Report.pdf");
+        const loaded = await PDFDocument.load(fs.readFileSync(mixedRes.filePath));
+        assert.equal(loaded.getPageCount(), 4);
+      } finally {
+        await mixedRes.cleanup();
+      }
+
+      // Validation rejections & clean TEMP_ROOT
+      const beforeTemp = new Set(fs.readdirSync(TEMP_ROOT));
+
+      await assert.rejects(
+        () => buildMergedPdf({ items: [] }),
+        (err) => err?.isUserSafe === true,
+      );
+      await assert.rejects(
+        () => buildMergedPdf({ items: [{ kind: "pdf", buffer: pdfABuf, fileName: "solo.pdf" }] }),
+        (err) => err?.isUserSafe === true && /at least 1 more/i.test(err.message),
+      );
+      await assert.rejects(
+        () =>
+          buildMergedPdf({
+            items: Array.from({ length: MAX_CPDF_FILES + 1 }, (_, i) => ({
+              kind: "image",
+              buffer: portraitPng,
+              fileName: `p${i}.png`,
+            })),
+          }),
+        (err) => err?.isUserSafe === true && /20 files/i.test(err.message),
+      );
+
+      const pdf51 = await PDFDocument.create();
+      for (let i = 0; i < 51; i++) pdf51.addPage([100, 100]);
+      const pdf51Buf = Buffer.from(await pdf51.save());
+      await assert.rejects(
+        () =>
+          buildMergedPdf({
+            items: [
+              { kind: "pdf", buffer: pdf51Buf, fileName: "a.pdf" },
+              { kind: "pdf", buffer: pdf51Buf, fileName: "b.pdf" },
+            ],
+          }),
+        (err) => err?.isUserSafe === true && /100-page limit/i.test(err.message),
+      );
+
+      await assert.rejects(
+        () => buildMergedPdf({ items: [{ kind: "image", buffer: Buffer.from("GIF89a1234567890"), fileName: "a.gif" }] }),
+        (err) => err?.isUserSafe === true && /GIF/i.test(err.message),
+      );
+
+      const animWebp = Buffer.alloc(24);
+      animWebp.write("RIFF", 0, "ascii");
+      animWebp.write("WEBP", 8, "ascii");
+      animWebp.write("VP8X", 12, "ascii");
+      animWebp[20] = 0x02;
+      await assert.rejects(
+        () => buildMergedPdf({ items: [{ kind: "image", buffer: animWebp, fileName: "a.webp" }] }),
+        (err) => err?.isUserSafe === true && /Animated WebP/i.test(err.message),
+      );
+
+      await assert.rejects(
+        () => buildMergedPdf({ items: [{ kind: "image", buffer: Buffer.from("#EXTM3U\n#EXTINF:-1\nhttp://127.0.0.1/\n"), fileName: "bad.jpg" }] }),
+        (err) => err?.isUserSafe === true && /unsafe/i.test(err.message),
+      );
+
+      await assert.rejects(
+        () => buildMergedPdf({ items: [{ kind: "pdf", buffer: Buffer.from("%PDF-1.4\ncorrupt"), fileName: "bad.pdf" }] }),
+        (err) => err?.isUserSafe === true,
+      );
+
+      const afterTemp = new Set(fs.readdirSync(TEMP_ROOT));
+      assert.deepEqual([...afterTemp].filter((d) => !beforeTemp.has(d)), []);
+      console.log("✅ Test 7 passed: buildMergedPdf (A4, fit, merge, mixed, limits, security, & cleanup)");
+    }
+
+    // 8. Optional FFmpeg static WebP -> PDF check
+    {
+      const hasFfmpeg = await new Promise((resolve) => {
+        execFile("ffmpeg", ["-version"], { windowsHide: true }, (err) => resolve(!err));
+      });
+      if (!hasFfmpeg) {
+        console.log("⏭️  Test 8 skipped: ffmpeg not installed on local PATH");
+      } else {
+        const tmpWebpDir = path.join(TEMP_ROOT, `test_cpdf_webp_${crypto.randomUUID()}`);
+        fs.mkdirSync(tmpWebpDir, { recursive: true });
+        try {
+          const webpPath = path.join(tmpWebpDir, "static.webp");
+          await run("ffmpeg", ["-y", "-f", "lavfi", "-i", "color=c=blue:s=32x24:d=1", "-frames:v", "1", "-c:v", "libwebp", webpPath]);
+          const webpRes = await buildMergedPdf({
+            items: [{ kind: "image", filePath: webpPath, fileName: "photo.webp" }],
+            layout: "fit",
+          });
+          try {
+            assert.equal(webpRes.pageCount, 1);
+            assert.equal(webpRes.fileName, "photo.pdf");
+            const loaded = await PDFDocument.load(fs.readFileSync(webpRes.filePath));
+            assert.equal(loaded.getPageCount(), 1);
+          } finally {
+            await webpRes.cleanup();
+          }
+        } finally {
+          await fs.promises.rm(tmpWebpDir, { recursive: true, force: true });
+        }
+        console.log("✅ Test 8 passed: buildMergedPdf static WebP via FFmpeg");
       }
     }
   })();

@@ -9,6 +9,7 @@ import {
   downloadMediaCapped,
   downloadMediaToFileCapped,
   extractClipVideoNode,
+  extractPdfBuildInputNode,
   extractResizeImageNode,
   extractStickerMediaNode,
   getQuotedContext,
@@ -587,6 +588,71 @@ async function runTests() {
       null,
     );
     console.log("✅ Index Test 14 passed: extractResizeImageNode image/doc/GIF checks");
+  }
+
+  // 15. extractPdfBuildInputNode accepts photos, image docs, PDFs; flags GIFs; rejects non-supported types
+  {
+    assert.deepEqual(
+      extractPdfBuildInputNode({
+        imageMessage: { mimetype: "image/jpeg", fileLength: 1024 },
+      }),
+      { kind: "image", mime: "image/jpeg", fileLength: 1024, fileName: "" },
+    );
+    assert.deepEqual(
+      extractPdfBuildInputNode({
+        documentMessage: { mimetype: "image/png", fileName: "scan.png", fileLength: 2048 },
+      }),
+      { kind: "image", mime: "image/png", fileLength: 2048, fileName: "scan.png" },
+    );
+    assert.deepEqual(
+      extractPdfBuildInputNode({
+        documentMessage: { mimetype: "application/octet-stream", fileName: "pic.WEBP", fileLength: 3000 },
+      }),
+      { kind: "image", mime: "image/webp", fileLength: 3000, fileName: "pic.WEBP" },
+    );
+    assert.deepEqual(
+      extractPdfBuildInputNode({
+        documentMessage: { mimetype: "application/pdf", fileName: "bill.pdf", fileLength: 4096 },
+      }),
+      { kind: "pdf", mime: "application/pdf", fileLength: 4096, fileName: "bill.pdf" },
+    );
+    assert.deepEqual(
+      extractPdfBuildInputNode({
+        documentMessage: { mimetype: "application/octet-stream", fileName: "CONTRACT.PDF", fileLength: 5000 },
+      }),
+      { kind: "pdf", mime: "application/pdf", fileLength: 5000, fileName: "CONTRACT.PDF" },
+    );
+    assert.deepEqual(
+      extractPdfBuildInputNode({
+        documentMessage: { mimetype: "image/gif", fileName: "loop.gif", fileLength: 999 },
+      }),
+      { kind: "gif", fileLength: 999 },
+    );
+    assert.deepEqual(
+      extractPdfBuildInputNode({
+        videoMessage: { mimetype: "video/mp4", fileLength: 888, gifPlayback: true },
+      }),
+      { kind: "gif", fileLength: 888 },
+    );
+    assert.equal(
+      extractPdfBuildInputNode({
+        documentMessage: { mimetype: "application/zip", fileName: "archive.zip", fileLength: 1000 },
+      }),
+      null,
+    );
+    assert.equal(
+      extractPdfBuildInputNode({
+        videoMessage: { mimetype: "video/mp4", fileLength: 1000, gifPlayback: false },
+      }),
+      null,
+    );
+    assert.equal(
+      extractPdfBuildInputNode({
+        stickerMessage: { mimetype: "image/webp", fileLength: 500 },
+      }),
+      null,
+    );
+    console.log("✅ Index Test 15 passed: extractPdfBuildInputNode image/PDF/GIF checks");
   }
 }
 
