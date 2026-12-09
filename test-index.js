@@ -14,6 +14,7 @@ import {
   extractStickerMediaNode,
   getQuotedContext,
   withJobSlot,
+  withPdfBuildSlot,
 } from "./index.js";
 
 function deferred() {
@@ -653,6 +654,104 @@ async function runTests() {
       null,
     );
     console.log("✅ Index Test 15 passed: extractPdfBuildInputNode image/PDF/GIF checks");
+  }
+
+  // 16. withPdfBuildSlot enforces max 1 concurrent build, error release, queue cap 5, & global slot coexistence
+  {
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const order = [];
+    const seq = await Promise.all(
+      [0, 1, 2].map((i) =>
+        withPdfBuildSlot(async () => {
+          order.push(i);
+          inFlight += 1;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 15));
+          inFlight -= 1;
+          if (i === 0) throw new Error("pdf-boom");
+          return i;
+        }).catch((e) => e.message),
+      ),
+    );
+    assert.equal(peakInFlight, 1);
+    assert.equal(inFlight, 0);
+    assert.deepEqual(order, [0, 1, 2]);
+    assert.deepEqual(seq, ["pdf-boom", 1, 2]);
+
+    // Queue cap = 5 (1 active + 5 waiting = 6 accepted, 7th rejected)
+    const gate = deferred();
+    let capInFlight = 0;
+    const accepted = Array.from({ length: 6 }, (_, i) =>
+      withPdfBuildSlot(async () => {
+        capInFlight += 1;
+        await gate.promise;
+        capInFlight -= 1;
+        return i;
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(capInFlight, 1);
+    await assert.rejects(
+      () => withPdfBuildSlot(async () => "too-many"),
+      (err) => err?.isUserSafe === true && /Bot is busy/i.test(err.message),
+    );
+    gate.resolve();
+    assert.equal((await Promise.all(accepted)).length, 6);
+
+    // Waiting 2nd PDF job does NOT starve global slot (other command runs concurrently on 2nd slot)
+    const pdfGate = deferred();
+    const otherGate = deferred();
+    let globalActive = 0;
+    let globalPeak = 0;
+    let pdfActive = 0;
+    let pdfPeak = 0;
+    let otherRanWhilePdfWaiting = false;
+
+    const pdf1 = withPdfBuildSlot(() =>
+      withJobSlot(async () => {
+        pdfActive += 1;
+        globalActive += 1;
+        pdfPeak = Math.max(pdfPeak, pdfActive);
+        globalPeak = Math.max(globalPeak, globalActive);
+        await pdfGate.promise;
+        pdfActive -= 1;
+        globalActive -= 1;
+        return "pdf1";
+      }),
+    );
+
+    const pdf2 = withPdfBuildSlot(() =>
+      withJobSlot(async () => {
+        pdfActive += 1;
+        globalActive += 1;
+        pdfPeak = Math.max(pdfPeak, pdfActive);
+        globalPeak = Math.max(globalPeak, globalActive);
+        await new Promise((r) => setTimeout(r, 10));
+        pdfActive -= 1;
+        globalActive -= 1;
+        return "pdf2";
+      }),
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    const otherJob = withJobSlot(async () => {
+      globalActive += 1;
+      globalPeak = Math.max(globalPeak, globalActive);
+      otherRanWhilePdfWaiting = pdfActive === 1 && globalActive === 2;
+      await otherGate.promise;
+      globalActive -= 1;
+      return "other";
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(otherRanWhilePdfWaiting, true);
+    otherGate.resolve();
+    pdfGate.resolve();
+    assert.deepEqual(await Promise.all([pdf1, pdf2, otherJob]), ["pdf1", "pdf2", "other"]);
+    assert.equal(pdfPeak, 1);
+    assert.equal(globalPeak, 2);
+    console.log("✅ Index Test 16 passed: withPdfBuildSlot max 1, queue cap, & global slot coexistence");
   }
 }
 

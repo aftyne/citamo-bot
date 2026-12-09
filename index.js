@@ -73,6 +73,7 @@ const INLINE_LIMIT_MB = 50;
 const MAX_STICKER_BYTES = 15 * 1024 * 1024;
 const MAX_CONCURRENT_JOBS = 2;
 const MAX_QUEUED_JOBS = 10;
+const MAX_QUEUED_PDF_BUILDS = 5;
 const MAX_PENDING_MENUS = 100;
 const MAX_PENDING_CLIPS = 100;
 const MAX_PENDING_RESIZES = 100;
@@ -132,9 +133,6 @@ Sites: YouTube, TikTok, Instagram, Facebook, X, Reddit, Pinterest, SoundCloud.`;
 const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || "warn" });
 
 let activeSock = null;
-
-let activeJobs = 0;
-const waitQueue = [];
 
 const sentMessageIds = new Set();
 
@@ -265,26 +263,33 @@ async function replyError(msg, err, { logLabel, prefix, fallback }) {
   ).catch(() => {});
 }
 
-export async function withJobSlot(fn) {
-  if (activeJobs >= MAX_CONCURRENT_JOBS) {
-    if (waitQueue.length >= MAX_QUEUED_JOBS) {
-      throw userError("Bot is busy. Try again in a moment.");
-    }
-    await new Promise((resolve) => waitQueue.push(resolve));
-  } else {
-    activeJobs++;
-  }
-  try {
-    return await fn();
-  } finally {
-    if (waitQueue.length > 0) {
-      const next = waitQueue.shift();
-      next();
+function createSemaphore(maxConcurrent, maxQueued) {
+  let active = 0;
+  const queue = [];
+  return async (fn) => {
+    if (active >= maxConcurrent) {
+      if (queue.length >= maxQueued) {
+        throw userError("Bot is busy. Try again in a moment.");
+      }
+      await new Promise((resolve) => queue.push(resolve));
     } else {
-      activeJobs--;
+      active++;
     }
-  }
+    try {
+      return await fn();
+    } finally {
+      if (queue.length > 0) {
+        const next = queue.shift();
+        next();
+      } else {
+        active--;
+      }
+    }
+  };
 }
+
+export const withJobSlot = createSemaphore(MAX_CONCURRENT_JOBS, MAX_QUEUED_JOBS);
+export const withPdfBuildSlot = createSemaphore(1, MAX_QUEUED_PDF_BUILDS);
 
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 30_000;
 
@@ -2284,58 +2289,60 @@ async function executePdfBuildJob(msg, session, { layout, customName }) {
   let result;
   let earlyCleanup = null;
   try {
-    await withJobSlot(async () => {
-      await withJobDir("cpdf", async (jobDir, cleanup) => {
-        earlyCleanup = cleanup;
-        let totalBytesDownloaded = 0;
-        const downloadedItems = [];
+    await withPdfBuildSlot(() =>
+      withJobSlot(async () => {
+        await withJobDir("cpdf", async (jobDir, cleanup) => {
+          earlyCleanup = cleanup;
+          let totalBytesDownloaded = 0;
+          const downloadedItems = [];
 
-        for (let i = 0; i < session.items.length; i++) {
-          const item = session.items[i];
-          const remaining = Math.min(MAX_PDF_BYTES, MAX_CPDF_INPUT_TOTAL_BYTES - totalBytesDownloaded);
-          if (remaining <= 0) {
-            throw userError("Total file size exceeds the 50 MB limit.");
+          for (let i = 0; i < session.items.length; i++) {
+            const item = session.items[i];
+            const remaining = Math.min(MAX_PDF_BYTES, MAX_CPDF_INPUT_TOTAL_BYTES - totalBytesDownloaded);
+            if (remaining <= 0) {
+              throw userError("Total file size exceeds the 50 MB limit.");
+            }
+
+            const sizeMsg =
+              remaining < MAX_PDF_BYTES
+                ? "Total file size exceeds the 50 MB limit."
+                : "File is over the 20 MB limit.";
+            const itemPath = path.join(jobDir, `item_${i}.bin`);
+            const bytes = await downloadMediaToFileCapped(item.targetMsg, itemPath, remaining, sizeMsg);
+            totalBytesDownloaded += bytes;
+            downloadedItems.push({
+              kind: item.kind,
+              filePath: itemPath,
+              fileName: item.fileName || "",
+            });
           }
 
-          const sizeMsg =
-            remaining < MAX_PDF_BYTES
-              ? "Total file size exceeds the 50 MB limit."
-              : "File is over the 20 MB limit.";
-          const itemPath = path.join(jobDir, `item_${i}.bin`);
-          const bytes = await downloadMediaToFileCapped(item.targetMsg, itemPath, remaining, sizeMsg);
-          totalBytesDownloaded += bytes;
-          downloadedItems.push({
-            kind: item.kind,
-            filePath: itemPath,
-            fileName: item.fileName || "",
+          result = await buildMergedPdf({
+            items: downloadedItems,
+            layout,
+            customName,
+            existingJobDir: jobDir,
+            existingCleanup: cleanup,
           });
-        }
-
-        result = await buildMergedPdf({
-          items: downloadedItems,
-          layout,
-          customName,
-          existingJobDir: jobDir,
-          existingCleanup: cleanup,
+          earlyCleanup = null;
         });
-        earlyCleanup = null;
-      });
 
-      const caption = buildPdfSummaryCaption(result);
-      console.log(
-        `[.cpdf] Sending ${result.fileName} (${result.pageCount}p, ${(result.bytes / 1024).toFixed(1)} KB) to ${jid}`,
-      );
-      await sendSafe(
-        jid,
-        {
-          document: { url: result.filePath },
-          mimetype: "application/pdf",
-          fileName: result.fileName,
-          caption,
-        },
-        { quoted: msg },
-      );
-    });
+        const caption = buildPdfSummaryCaption(result);
+        console.log(
+          `[.cpdf] Sending ${result.fileName} (${result.pageCount}p, ${(result.bytes / 1024).toFixed(1)} KB) to ${jid}`,
+        );
+        await sendSafe(
+          jid,
+          {
+            document: { url: result.filePath },
+            mimetype: "application/pdf",
+            fileName: result.fileName,
+            caption,
+          },
+          { quoted: msg },
+        );
+      }),
+    );
 
     await react("✅").catch(() => {});
   } catch (err) {

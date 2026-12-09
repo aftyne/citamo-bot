@@ -19,6 +19,7 @@ export {
   killActiveChildren,
   probeCodecs,
   run,
+  runNodeWorker,
   withJobDir,
 } from "./lib/process-runner.js";
 

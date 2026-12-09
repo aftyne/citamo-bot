@@ -7,7 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import zlib from "node:zlib";
 import { PDFDocument } from "pdf-lib";
-import { assertSafePublicUrl, run, TEMP_ROOT } from "./downloader.js";
+import { assertSafePublicUrl, run, runNodeWorker, TEMP_ROOT } from "./downloader.js";
 import {
   assertPdfMagicBytes,
   buildMergedPdf,
@@ -411,8 +411,71 @@ function runTests() {
         await mixedRes.cleanup();
       }
 
-      // Validation rejections & clean TEMP_ROOT
+      // Validation rejections, 16 MP cap, TEMP_ROOT sentinel safety, worker timeout, & cleanup
       const beforeTemp = new Set(fs.readdirSync(TEMP_ROOT));
+      const sentinelFile = path.join(TEMP_ROOT, `test_sentinel_${crypto.randomUUID()}.txt`);
+      fs.writeFileSync(sentinelFile, "keep-me");
+      try {
+        const sentinelRes = await buildMergedPdf({
+          items: [{ kind: "image", buffer: portraitPng, fileName: "keep.png" }],
+        });
+        try {
+          assert.equal(fs.existsSync(sentinelFile), true);
+          assert.equal(fs.readFileSync(sentinelFile, "utf8"), "keep-me");
+        } finally {
+          await sentinelRes.cleanup();
+        }
+      } finally {
+        fs.rmSync(sentinelFile, { force: true });
+      }
+
+      // Synthetic 5000x4000 (20 MP > 16 MP) PNG IHDR rejected before embedPng
+      const bigPng = makeTestPng(1, 1);
+      const ihdrOffset = bigPng.indexOf(Buffer.from("IHDR")) + 4;
+      bigPng.writeUInt32BE(5000, ihdrOffset);
+      bigPng.writeUInt32BE(4000, ihdrOffset + 4);
+      await assert.rejects(
+        () => buildMergedPdf({ items: [{ kind: "image", buffer: bigPng, fileName: "huge.png" }] }),
+        (err) => err?.isUserSafe === true && /16 MP/i.test(err.message),
+      );
+
+      // Synthetic non-animated 5000x4000 VP8X WebP rejected before FFmpeg
+      const bigWebp = Buffer.alloc(30);
+      bigWebp.write("RIFF", 0, "ascii");
+      bigWebp.write("WEBP", 8, "ascii");
+      bigWebp.write("VP8X", 12, "ascii");
+      bigWebp[20] = 0x00;
+      const wMinus1 = 5000 - 1;
+      const hMinus1 = 4000 - 1;
+      bigWebp[24] = wMinus1 & 0xff;
+      bigWebp[25] = (wMinus1 >> 8) & 0xff;
+      bigWebp[26] = (wMinus1 >> 16) & 0xff;
+      bigWebp[27] = hMinus1 & 0xff;
+      bigWebp[28] = (hMinus1 >> 8) & 0xff;
+      bigWebp[29] = (hMinus1 >> 16) & 0xff;
+      await assert.rejects(
+        () => buildMergedPdf({ items: [{ kind: "image", buffer: bigWebp, fileName: "huge.webp" }] }),
+        (err) => err?.isUserSafe === true && /16 MP/i.test(err.message),
+      );
+
+      // runNodeWorker hard timeout kills hanging worker cleanly
+      const hangDir = path.join(TEMP_ROOT, `test_hang_${crypto.randomUUID()}`);
+      fs.mkdirSync(hangDir, { recursive: true });
+      const hangScript = path.join(hangDir, "hang.mjs");
+      fs.writeFileSync(hangScript, "setTimeout(() => {}, 30000);\n");
+      try {
+        await assert.rejects(
+          () =>
+            runNodeWorker(
+              hangScript,
+              {},
+              { timeoutMs: 150, maxOldSpaceMb: 128, timeoutMsg: "Timed out cleanly." },
+            ),
+          (err) => err?.isUserSafe === true && err?.isTimeout === true,
+        );
+      } finally {
+        await fs.promises.rm(hangDir, { recursive: true, force: true });
+      }
 
       await assert.rejects(
         () => buildMergedPdf({ items: [] }),
@@ -475,10 +538,10 @@ function runTests() {
 
       const afterTemp = new Set(fs.readdirSync(TEMP_ROOT));
       assert.deepEqual([...afterTemp].filter((d) => !beforeTemp.has(d)), []);
-      console.log("✅ Test 7 passed: buildMergedPdf (A4, fit, merge, mixed, limits, security, & cleanup)");
+      console.log("✅ Test 7 passed: buildMergedPdf worker isolation, 16 MP cap, timeout kill, & cleanup");
     }
 
-    // 8. Optional FFmpeg static WebP -> PDF check
+    // 8. Optional FFmpeg static WebP -> PDF check (opaque -> JPEG, alpha -> PNG)
     {
       const hasFfmpeg = await new Promise((resolve) => {
         execFile("ffmpeg", ["-version"], { windowsHide: true }, (err) => resolve(!err));
@@ -489,24 +552,67 @@ function runTests() {
         const tmpWebpDir = path.join(TEMP_ROOT, `test_cpdf_webp_${crypto.randomUUID()}`);
         fs.mkdirSync(tmpWebpDir, { recursive: true });
         try {
-          const webpPath = path.join(tmpWebpDir, "static.webp");
-          await run("ffmpeg", ["-y", "-f", "lavfi", "-i", "color=c=blue:s=32x24:d=1", "-frames:v", "1", "-c:v", "libwebp", webpPath]);
-          const webpRes = await buildMergedPdf({
-            items: [{ kind: "image", filePath: webpPath, fileName: "photo.webp" }],
+          const opaqueWebpPath = path.join(tmpWebpDir, "opaque.webp");
+          await run("ffmpeg", [
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=32x24:d=1",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "libwebp",
+            opaqueWebpPath,
+          ]);
+          const opaqueRes = await buildMergedPdf({
+            items: [{ kind: "image", filePath: opaqueWebpPath, fileName: "photo.webp" }],
             layout: "fit",
           });
           try {
-            assert.equal(webpRes.pageCount, 1);
-            assert.equal(webpRes.fileName, "photo.pdf");
-            const loaded = await PDFDocument.load(fs.readFileSync(webpRes.filePath));
+            assert.equal(opaqueRes.pageCount, 1);
+            assert.equal(opaqueRes.fileName, "photo.pdf");
+            const opaquePdfBuf = fs.readFileSync(opaqueRes.filePath);
+            assert.ok(opaquePdfBuf.includes(Buffer.from("/DCTDecode")), "Expected opaque WebP to embed as JPEG");
+            const loaded = await PDFDocument.load(opaquePdfBuf);
             assert.equal(loaded.getPageCount(), 1);
           } finally {
-            await webpRes.cleanup();
+            await opaqueRes.cleanup();
+          }
+
+          const alphaWebpPath = path.join(tmpWebpDir, "alpha.webp");
+          await run("ffmpeg", [
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue@0.5:s=32x24:d=1,format=rgba",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "libwebp",
+            "-lossless",
+            "1",
+            alphaWebpPath,
+          ]);
+          const alphaRes = await buildMergedPdf({
+            items: [{ kind: "image", filePath: alphaWebpPath, fileName: "sticker.webp" }],
+            layout: "fit",
+          });
+          try {
+            assert.equal(alphaRes.pageCount, 1);
+            const alphaPdfBuf = fs.readFileSync(alphaRes.filePath);
+            assert.equal(alphaPdfBuf.includes(Buffer.from("/DCTDecode")), false, "Expected transparent WebP to stay PNG");
+            assert.ok(alphaPdfBuf.includes(Buffer.from("/SMask")), "Expected transparent WebP alpha SMask in PDF");
+            const loaded = await PDFDocument.load(alphaPdfBuf);
+            assert.equal(loaded.getPageCount(), 1);
+          } finally {
+            await alphaRes.cleanup();
           }
         } finally {
           await fs.promises.rm(tmpWebpDir, { recursive: true, force: true });
         }
-        console.log("✅ Test 8 passed: buildMergedPdf static WebP via FFmpeg");
+        console.log("✅ Test 8 passed: buildMergedPdf opaque WebP->JPEG & alpha WebP->PNG via FFmpeg");
       }
     }
   })();
