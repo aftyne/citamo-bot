@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -16,6 +17,12 @@ import {
   run,
   withJobDir,
 } from "./downloader.js";
+
+function hasFfmpegBinary() {
+  return new Promise((resolve) => {
+    execFile("ffmpeg", ["-version"], { windowsHide: true }, (err) => resolve(!err));
+  });
+}
 
 async function runTests() {
   // 1. parseResizeArgs: empty, presets, img flag, urls, order independence, rejections
@@ -133,7 +140,10 @@ async function runTests() {
   }
 
   // 4. FFmpeg integration: resize PNG (with alpha), JPEG, and static WebP cleanly
-  {
+  const hasFfmpeg = await hasFfmpegBinary();
+  if (!hasFfmpeg) {
+    console.log("⏭️  Resize Test 4 skipped: ffmpeg not installed on local PATH (installed in Docker)");
+  } else {
     await withJobDir("test_resize_fixtures", async (fixtureDir, cleanupFixtures) => {
       try {
         const pngPath = path.join(fixtureDir, "src.png");
@@ -240,40 +250,57 @@ async function runTests() {
 
   // 5. Reject animated GIF / animated WebP & fake playlist headers cleanly
   {
-    await withJobDir("test_resize_reject", async (fixtureDir, cleanupFixtures) => {
-      try {
-        const gifPath = path.join(fixtureDir, "anim.gif");
-        const animWebpPath = path.join(fixtureDir, "anim.webp");
-        await run("ffmpeg", [
-          "-y",
-          "-f", "lavfi",
-          "-i", "testsrc=size=64x64:rate=10:duration=1",
-          gifPath,
-        ], 15_000);
-        await run("ffmpeg", [
-          "-y",
-          "-f", "lavfi",
-          "-i", "testsrc=size=64x64:rate=10:duration=1",
-          "-c:v", "libwebp",
-          animWebpPath,
-        ], 15_000);
+    const animWebpHeader = Buffer.alloc(24);
+    Buffer.from("RIFF").copy(animWebpHeader, 0);
+    Buffer.from("WEBP").copy(animWebpHeader, 8);
+    Buffer.from("VP8X").copy(animWebpHeader, 12);
+    animWebpHeader[20] = 0x02;
 
-        await assert.rejects(
-          () => resizeImage({ buffer: fs.readFileSync(gifPath), mime: "image/gif", percent: 50 }),
-          (err) => err?.isUserSafe === true && /Animated images and GIFs/i.test(err.message),
-        );
-        await assert.rejects(
-          () => resizeImage({ buffer: fs.readFileSync(animWebpPath), mime: "image/webp", percent: 50 }),
-          (err) => err?.isUserSafe === true && /Animated images and GIFs/i.test(err.message),
-        );
-        await assert.rejects(
-          () => resizeImage({ buffer: Buffer.from("#EXTM3U\nhttps://127.0.0.1/"), mime: "image/jpeg", percent: 50 }),
-          (err) => err?.isUserSafe === true && /Unsupported or unsafe media file/i.test(err.message),
-        );
-      } finally {
-        await cleanupFixtures();
-      }
-    });
+    await assert.rejects(
+      () => resizeImage({ buffer: Buffer.from("GIF89a"), mime: "image/gif", percent: 50 }),
+      (err) => err?.isUserSafe === true && /Animated images and GIFs/i.test(err.message),
+    );
+    await assert.rejects(
+      () => resizeImage({ buffer: animWebpHeader, mime: "image/webp", percent: 50 }),
+      (err) => err?.isUserSafe === true && /Animated images and GIFs/i.test(err.message),
+    );
+    await assert.rejects(
+      () => resizeImage({ buffer: Buffer.from("#EXTM3U\nhttps://127.0.0.1/"), mime: "image/jpeg", percent: 50 }),
+      (err) => err?.isUserSafe === true && /Unsupported or unsafe media file/i.test(err.message),
+    );
+
+    if (hasFfmpeg) {
+      await withJobDir("test_resize_reject", async (fixtureDir, cleanupFixtures) => {
+        try {
+          const gifPath = path.join(fixtureDir, "anim.gif");
+          const animWebpPath = path.join(fixtureDir, "anim.webp");
+          await run("ffmpeg", [
+            "-y",
+            "-f", "lavfi",
+            "-i", "testsrc=size=64x64:rate=10:duration=1",
+            gifPath,
+          ], 15_000);
+          await run("ffmpeg", [
+            "-y",
+            "-f", "lavfi",
+            "-i", "testsrc=size=64x64:rate=10:duration=1",
+            "-c:v", "libwebp",
+            animWebpPath,
+          ], 15_000);
+
+          await assert.rejects(
+            () => resizeImage({ buffer: fs.readFileSync(gifPath), mime: "image/gif", percent: 50 }),
+            (err) => err?.isUserSafe === true && /Animated images and GIFs/i.test(err.message),
+          );
+          await assert.rejects(
+            () => resizeImage({ buffer: fs.readFileSync(animWebpPath), mime: "image/webp", percent: 50 }),
+            (err) => err?.isUserSafe === true && /Animated images and GIFs/i.test(err.message),
+          );
+        } finally {
+          await cleanupFixtures();
+        }
+      });
+    }
 
     const leftover = fs.readdirSync(TEMP_ROOT);
     assert.deepEqual(leftover, [], `TEMP_ROOT must be empty, found: ${leftover.join(", ")}`);
