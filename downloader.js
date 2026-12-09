@@ -67,5 +67,28 @@ export {
   parseResizeArgs,
   parseResizePromptReply,
   probeImageForResize,
+  probeStaticImage,
   resizeImage,
 } from "./lib/resize.js";
+
+export {
+  IMAGE_COMPRESS_PRESETS,
+  MAX_COMPRESS_IMAGE_BYTES,
+  MAX_COMPRESS_VIDEO_BYTES,
+  MAX_COMPRESS_VIDEO_DURATION_SEC,
+  MAX_IMAGE_TARGET_BYTES,
+  MAX_VIDEO_TARGET_BYTES,
+  MIN_IMAGE_TARGET_BYTES,
+  MIN_VIDEO_TARGET_BYTES,
+  VIDEO_COMPRESS_PRESETS,
+  buildCompressCaption,
+  buildCompressMenuText,
+  calculateVideoBitratePlan,
+  compressImageToTarget,
+  compressVideoToTarget,
+  parseByteSizeToken,
+  parseCompressArgs,
+  parseCompressPromptReply,
+  probeVideoForCompress,
+  selectCompressPresets,
+} from "./lib/compress.js";

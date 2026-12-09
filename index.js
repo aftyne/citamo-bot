@@ -20,25 +20,42 @@ import pino from "pino";
 import qrcode from "qrcode-terminal";
 import {
   MAX_CLIP_INPUT_BYTES,
+  MAX_COMPRESS_IMAGE_BYTES,
+  MAX_COMPRESS_VIDEO_BYTES,
+  MAX_COMPRESS_VIDEO_DURATION_SEC,
+  MAX_IMAGE_TARGET_BYTES,
   MAX_RESIZE_BYTES,
+  MAX_VIDEO_TARGET_BYTES,
+  MIN_IMAGE_TARGET_BYTES,
+  MIN_VIDEO_TARGET_BYTES,
   buildClipCaption,
+  buildCompressCaption,
+  buildCompressMenuText,
   buildResizeCaption,
   buildResizeMenuText,
   clipLocalVideo,
+  compressImageToTarget,
+  compressVideoToTarget,
   downloadAndClipUrl,
   downloadVideo,
   downloadAndOptimizeForStatus,
   downloadAudioMp3,
   downloadClipForSoundSticker,
+  formatByteSize,
   isPinterestUrl,
   killActiveChildren,
   parseClipArgs,
+  parseCompressArgs,
+  parseCompressPromptReply,
   parseResizeArgs,
   parseResizePromptReply,
   probeImageForResize,
   probeMediaInfo,
+  probeStaticImage,
+  probeVideoForCompress,
   redactUrlCredentials,
   resizeImage,
+  selectCompressPresets,
   TEMP_ROOT,
   userError,
   withJobDir,
@@ -77,6 +94,7 @@ const MAX_QUEUED_PDF_BUILDS = 5;
 const MAX_PENDING_MENUS = 100;
 const MAX_PENDING_CLIPS = 100;
 const MAX_PENDING_RESIZES = 100;
+const MAX_PENDING_COMPRESSES = 100;
 const MAX_PENDING_PDF_SESSIONS = 50;
 const MAX_PENDING_SOUND_STICKERS = 100;
 const JOB_COOLDOWN_MS = 5_000;
@@ -86,11 +104,12 @@ const MAX_RECONNECT_DELAY_MS = 60_000;
 const MENU_TTL_MS = 120_000;
 const CLIP_TTL_MS = 120_000;
 const RESIZE_TTL_MS = 120_000;
+const COMPRESS_TTL_MS = 120_000;
 const PDF_SESSION_TTL_MS = 180_000;
 const SOUND_STICKER_TTL_MS = 120_000;
 const HELP_COOLDOWN_MS = 10_000;
 const MAX_SENT_IDS = 200;
-const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc", ".crs"]);
+const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc", ".crs", ".ccomp"]);
 const C_USAGE = "Usage: `.c <url>` to download an HD video or carousel.";
 const CS_USAGE =
   "Usage: `.cs <url>` to download a Status-ready HD video (auto-splits over 60s).";
@@ -108,6 +127,8 @@ const PDF_USAGE =
   "Usage: Reply to or caption a PDF with `.cpng`, or send `.cpng <url>`. Optional: page range (`1-5`) or `img`.";
 const RESIZE_USAGE =
   "Usage: Reply to or caption an image with `.crs`, or send `.crs <url>`. Optional: percentage (`5-99%`) or `img`.";
+const COMPRESS_USAGE =
+  "Usage: Reply to or caption an image or video with `.ccomp` (e.g. `.ccomp 500kb` or `.ccomp 10mb`), or omit size for presets. Optional: `img` / `vid`.";
 const HELP_TEXT = `*Citamo Bot commands*
 
 *Video & audio*
@@ -125,6 +146,7 @@ const HELP_TEXT = `*Citamo Bot commands*
 
 *Images & PDF* _(reply, caption, or URL)_
 \`.crs [5-99%] [img] [url]\`: Resize image by percentage
+\`.ccomp [size] [img|vid]\`: Compress image or video to target size
 \`.cpdf [fit] [name]\`: Combine images and/or PDFs into one PDF
 \`.cpng [pages] [img] [url]\`: PDF to PNG
 
@@ -223,6 +245,11 @@ const pendingClips = createBoundedTtlMap({
 const pendingResizes = createBoundedTtlMap({
   maxSize: MAX_PENDING_RESIZES,
   ttlMs: RESIZE_TTL_MS,
+});
+
+const pendingCompresses = createBoundedTtlMap({
+  maxSize: MAX_PENDING_COMPRESSES,
+  ttlMs: COMPRESS_TTL_MS,
 });
 
 const pendingPdfSessions = createBoundedTtlMap({
@@ -747,6 +774,39 @@ export function extractPdfBuildInputNode(unwrapped) {
   return null;
 }
 
+export function extractCompressMediaNode(unwrapped) {
+  if (!unwrapped) return null;
+  const img = extractResizeImageNode(unwrapped);
+  if (img) {
+    if (img.kind === "gif") {
+      return { kind: "gif", fileLength: img.fileLength };
+    }
+    return {
+      kind: "image",
+      mime: img.mime,
+      fileLength: img.fileLength,
+      width: img.width || 0,
+      height: img.height || 0,
+      fileName: img.fileName || "",
+    };
+  }
+  const vid = extractClipVideoNode(unwrapped);
+  if (vid) {
+    if (vid.kind === "gif") {
+      return { kind: "gif", fileLength: vid.fileLength };
+    }
+    return {
+      kind: "video",
+      mime: vid.mime,
+      fileLength: vid.fileLength,
+      seconds: vid.seconds || 0,
+      ext: vid.ext || ".mp4",
+      fileName: unwrapped.documentMessage?.fileName || "",
+    };
+  }
+  return null;
+}
+
 export function getQuotedContext(msg, content = extractMessageContent(msg?.message)) {
   if (!content) return null;
   const contextInfo =
@@ -866,7 +926,7 @@ async function startSock() {
       activeSock = sock;
       reconnectAttempt = 0;
       startHeartbeat();
-      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .cclip, .crs, .cpdf, .csc, .cscs, .cdl, .cpng, and .chelp");
+      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .cclip, .crs, .ccomp, .cpdf, .csc, .cscs, .cdl, .cpng, and .chelp");
     }
     if (connection === "close") {
       activeSock = null;
@@ -1101,6 +1161,45 @@ async function startSock() {
         }
       }
 
+      if (pendingCompresses.has(menuKey)) {
+        if (choice === "cancel" || choice === "batal") {
+          pendingCompresses.delete(menuKey);
+          sendSafe(remoteJid, { text: "Compression cancelled." }, { quoted: msg }).catch(() => {});
+          continue;
+        }
+        if (!trimmed.startsWith(".")) {
+          const entry = pendingCompresses.get(menuKey);
+          const reply = parseCompressPromptReply(trimmed, {
+            presets: entry.presets,
+            awaitingCustom: entry.awaitingCustom,
+          });
+          if (reply.kind === "custom") {
+            handleCompressCustomPrompt(msg, menuKey, entry, reply.asInline).catch((e) =>
+              console.error(".ccomp custom prompt error:", e),
+            );
+            continue;
+          }
+          if (reply.kind === "compress") {
+            pendingCompresses.delete(menuKey);
+            executeCompressJob(msg, entry, reply.targetBytes, entry.asInline || reply.asInline).catch((e) =>
+              console.error(".ccomp prompt error:", e),
+            );
+            continue;
+          }
+          if (reply.kind === "invalid_size") {
+            const { limited } = checkJobRateLimit(senderJid);
+            if (!limited) {
+              sendSafe(
+                remoteJid,
+                { text: `Compression failed: ${reply.message}` },
+                { quoted: msg },
+              ).catch(() => {});
+            }
+            continue;
+          }
+        }
+      }
+
       if (choice === ".chelp" || choice === ".menu") {
         const now = Date.now();
         const existingHelp = helpCooldowns.get(remoteJid);
@@ -1174,6 +1273,10 @@ async function startSock() {
       } else if (cmd === ".crs") {
         handleResizeCommand(msg, content, menuKey, tokens.slice(1)).catch((e) =>
           console.error(".crs handler error:", e),
+        );
+      } else if (cmd === ".ccomp") {
+        handleCompressCommand(msg, content, menuKey, tokens.slice(1)).catch((e) =>
+          console.error(".ccomp handler error:", e),
         );
       } else if (cmd === ".cdl") {
         const arg1 = tokens[1];
@@ -2736,6 +2839,278 @@ async function executeResizeJob(msg, sourceSpec, percent, asImage) {
     });
   } finally {
     if (result?.cleanup) await result.cleanup();
+  }
+}
+
+async function handleCompressCustomPrompt(msg, menuKey, entry, asInline) {
+  const jid = msg.key.remoteJid;
+  const isVideo = entry.mediaInfo.kind === "video";
+  const promptMsg = isVideo
+    ? "Reply with a target size from 500 KB to 48 MB (for example `8mb` or `2.5mb`).\n_Reply `cancel` to stop. Expires in 2 minutes._"
+    : "Reply with a target size from 20 KB to 15 MB (for example `350kb` or `1.5mb`).\n_Reply `cancel` to stop. Expires in 2 minutes._";
+
+  await sendSafe(jid, { text: promptMsg }, { quoted: msg });
+  pendingCompresses.set(menuKey, {
+    ...entry,
+    asInline: entry.asInline || asInline,
+    awaitingCustom: true,
+  });
+}
+
+async function handleCompressCommand(msg, content, menuKey, rawArgs = []) {
+  const jid = msg.key.remoteJid;
+  const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
+
+  let parsed;
+  try {
+    parsed = parseCompressArgs(rawArgs);
+  } catch (err) {
+    await replyError(msg, err, {
+      logLabel: "Command .ccomp args failed",
+      prefix: "Compression failed",
+      fallback: "Use a target size like `500kb` or `10mb`, and optional `img` or `vid`.",
+    });
+    return;
+  }
+
+  let targetMsg = null;
+  let mediaInfo = extractCompressMediaNode(content);
+  if (mediaInfo) {
+    targetMsg = { key: msg.key, message: content };
+  }
+
+  if (!targetMsg) {
+    const quoted = getQuotedContext(msg, content);
+    if (quoted) {
+      const quotedInfo = extractCompressMediaNode(quoted.quotedMessage);
+      if (quotedInfo) {
+        mediaInfo = quotedInfo;
+        targetMsg = quoted.quotedTargetMsg;
+      }
+    }
+  }
+
+  if (mediaInfo?.kind === "gif") {
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      { text: "Compression failed: Animated GIFs are not supported. Send a static image or regular video." },
+      { quoted: msg },
+    ).catch(() => {});
+    return;
+  }
+
+  if (!targetMsg) {
+    await sendSafe(jid, { text: COMPRESS_USAGE }, { quoted: msg }).catch(() => {});
+    return;
+  }
+
+  try {
+    const isVideo = mediaInfo.kind === "video";
+    const maxInput = isVideo ? MAX_COMPRESS_VIDEO_BYTES : MAX_COMPRESS_IMAGE_BYTES;
+    const maxLabel = isVideo ? "50 MB" : "20 MB";
+    if (mediaInfo.fileLength > maxInput) {
+      throw userError(`${isVideo ? "Video" : "Image"} is over the ${maxLabel} limit.`);
+    }
+    if (isVideo && mediaInfo.seconds > MAX_COMPRESS_VIDEO_DURATION_SEC) {
+      throw userError("Video is over the 10-minute limit. Trim it first with `.cclip`.");
+    }
+
+    if (parsed.targetBytes !== null) {
+      return executeCompressJob(
+        msg,
+        { targetMsg, mediaInfo },
+        parsed.targetBytes,
+        parsed.asInline,
+      );
+    }
+
+    const minTarget = isVideo ? MIN_VIDEO_TARGET_BYTES : MIN_IMAGE_TARGET_BYTES;
+    const fastMime = (mediaInfo.mime || "").split(";")[0].trim().toLowerCase();
+    const canFastMenu = mediaInfo.fileLength > 0 && (isVideo || fastMime !== "image/webp");
+
+    let meta;
+    if (canFastMenu) {
+      if (mediaInfo.fileLength <= minTarget) {
+        throw userError(
+          `${isVideo ? "Video" : "Image"} is already ${formatByteSize(mediaInfo.fileLength)} (under minimum ${formatByteSize(minTarget)}).`,
+        );
+      }
+      if (
+        !isVideo &&
+        (mediaInfo.width > 8192 ||
+          mediaInfo.height > 8192 ||
+          mediaInfo.width * mediaInfo.height > 33_554_432)
+      ) {
+        throw userError("Image is too large (max 8192px or 32 MP).");
+      }
+      meta = {
+        mediaKind: mediaInfo.kind,
+        origBytes: mediaInfo.fileLength,
+        width: mediaInfo.width || 0,
+        height: mediaInfo.height || 0,
+        durationSec: mediaInfo.seconds || 0,
+      };
+    } else {
+      await react("🔍").catch(() => {});
+      meta = await withJobSlot(() =>
+        withJobDir("compress_probe", async (jobDir, cleanup) => {
+          try {
+            const ext = isVideo
+              ? mediaInfo.ext || ".mp4"
+              : path.extname(mediaInfo.fileName || "") || ".img";
+            const probePath = path.join(jobDir, `probe${ext}`);
+            await downloadMediaToFileCapped(
+              targetMsg,
+              probePath,
+              maxInput,
+              `${isVideo ? "Video" : "Image"} is over the ${maxLabel} limit.`,
+            );
+            if (isVideo) {
+              const p = await probeVideoForCompress(probePath);
+              if (p.bytes <= minTarget) {
+                throw userError(
+                  `Video is already ${formatByteSize(p.bytes)} (under minimum ${formatByteSize(minTarget)}).`,
+                );
+              }
+              return { mediaKind: "video", origBytes: p.bytes, durationSec: p.durationSec };
+            }
+            const p = await probeStaticImage(probePath, mediaInfo.mime);
+            if (p.bytes <= minTarget) {
+              throw userError(
+                `Image is already ${formatByteSize(p.bytes)} (under minimum ${formatByteSize(minTarget)}).`,
+              );
+            }
+            return { mediaKind: "image", origBytes: p.bytes, width: p.width, height: p.height };
+          } finally {
+            await cleanup().catch(() => {});
+          }
+        }),
+      );
+    }
+
+    const presets = selectCompressPresets(meta.mediaKind, meta.origBytes);
+    await sendSafe(jid, { text: buildCompressMenuText({ ...meta, presets }) }, { quoted: msg });
+    pendingCompresses.set(menuKey, {
+      targetMsg,
+      mediaInfo,
+      presets,
+      asInline: parsed.asInline,
+      awaitingCustom: false,
+    });
+  } catch (err) {
+    await replyError(msg, err, {
+      logLabel: "Command .ccomp prompt failed",
+      prefix: "Compression failed",
+      fallback: "Compression failed. Try a different image or video.",
+    });
+  }
+}
+
+async function executeCompressJob(msg, entry, targetBytes, asInline) {
+  const jid = msg.key.remoteJid;
+  const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
+  const isVideo = entry.mediaInfo.kind === "video";
+
+  try {
+    if (isVideo) {
+      if (targetBytes < MIN_VIDEO_TARGET_BYTES || targetBytes > MAX_VIDEO_TARGET_BYTES) {
+        throw userError("Video target size must be between 500 KB and 48 MB.");
+      }
+      if (entry.mediaInfo.fileLength > MAX_COMPRESS_VIDEO_BYTES) {
+        throw userError("Video is over the 50 MB limit.");
+      }
+      if (entry.mediaInfo.seconds > MAX_COMPRESS_VIDEO_DURATION_SEC) {
+        throw userError("Video is over the 10-minute limit. Trim it first with `.cclip`.");
+      }
+    } else {
+      if (targetBytes < MIN_IMAGE_TARGET_BYTES || targetBytes > MAX_IMAGE_TARGET_BYTES) {
+        throw userError("Image target size must be between 20 KB and 15 MB.");
+      }
+      if (entry.mediaInfo.fileLength > MAX_COMPRESS_IMAGE_BYTES) {
+        throw userError("Image is over the 20 MB limit.");
+      }
+    }
+
+    if (entry.mediaInfo.fileLength > 0 && entry.mediaInfo.fileLength <= targetBytes) {
+      throw userError(
+        `${isVideo ? "Video" : "Image"} is already ${formatByteSize(entry.mediaInfo.fileLength)} (under your ${formatByteSize(targetBytes)} target).`,
+        { code: "ALREADY_UNDER_TARGET" },
+      );
+    }
+  } catch (err) {
+    await replyError(msg, err, {
+      logLabel: "Command .ccomp pre-check failed",
+      prefix: "Compression failed",
+      fallback: "Compression failed. Check the target size and try again.",
+    });
+    return;
+  }
+
+  await react("⏳").catch(() => {});
+  let result;
+  let earlyCleanup = null;
+  try {
+    await withJobSlot(async () => {
+      await withJobDir("compress", async (jobDir, cleanup) => {
+        earlyCleanup = cleanup;
+        const maxInput = isVideo ? MAX_COMPRESS_VIDEO_BYTES : MAX_COMPRESS_IMAGE_BYTES;
+        const limitMsg = isVideo ? "Video is over the 50 MB limit." : "Image is over the 20 MB limit.";
+        const ext = isVideo
+          ? entry.mediaInfo.ext || ".mp4"
+          : path.extname(entry.mediaInfo.fileName || "") || ".img";
+        const inputPath = path.join(jobDir, `input${ext}`);
+        await downloadMediaToFileCapped(entry.targetMsg, inputPath, maxInput, limitMsg);
+
+        if (isVideo) {
+          result = await compressVideoToTarget({
+            filePath: inputPath,
+            fileName: entry.mediaInfo.fileName || "",
+            targetBytes,
+            existingJobDir: jobDir,
+            existingCleanup: cleanup,
+          });
+        } else {
+          result = await compressImageToTarget({
+            filePath: inputPath,
+            mime: entry.mediaInfo.mime,
+            fileName: entry.mediaInfo.fileName || "",
+            targetBytes,
+            existingJobDir: jobDir,
+            existingCleanup: cleanup,
+          });
+        }
+        earlyCleanup = null;
+      });
+
+      const caption = buildCompressCaption({ mediaKind: entry.mediaInfo.kind, ...result });
+      console.log(`[.ccomp] Sending ${caption} (${asInline ? "inline" : "document"}) to ${jid}`);
+      const payload = asInline
+        ? isVideo
+          ? { video: { url: result.filePath }, mimetype: "video/mp4", caption }
+          : { image: { url: result.filePath }, caption }
+        : {
+            document: { url: result.filePath },
+            mimetype: result.mime,
+            fileName: result.fileName,
+            caption,
+          };
+      await sendSafe(jid, payload, { quoted: msg });
+    });
+
+    await react("✅").catch(() => {});
+  } catch (err) {
+    await replyError(msg, err, {
+      logLabel: "Command .ccomp failed",
+      prefix: "Compression failed",
+      fallback: "Compression failed. Try a different image or video.",
+    });
+  } finally {
+    if (result?.cleanup) {
+      await result.cleanup();
+    } else if (earlyCleanup) {
+      await earlyCleanup().catch(() => {});
+    }
   }
 }
 

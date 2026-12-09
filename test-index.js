@@ -9,6 +9,7 @@ import {
   downloadMediaCapped,
   downloadMediaToFileCapped,
   extractClipVideoNode,
+  extractCompressMediaNode,
   extractPdfBuildInputNode,
   extractResizeImageNode,
   extractStickerMediaNode,
@@ -752,6 +753,59 @@ async function runTests() {
     assert.equal(pdfPeak, 1);
     assert.equal(globalPeak, 2);
     console.log("✅ Index Test 16 passed: withPdfBuildSlot max 1, queue cap, & global slot coexistence");
+  }
+
+  // 17. extractCompressMediaNode accepts static images, image docs, videos, video docs; flags GIFs; rejects PDFs/stickers
+  {
+    assert.deepEqual(
+      extractCompressMediaNode({
+        imageMessage: { mimetype: "image/jpeg", fileLength: 1024, width: 800, height: 600 },
+      }),
+      { kind: "image", mime: "image/jpeg", fileLength: 1024, width: 800, height: 600, fileName: "" },
+    );
+    assert.deepEqual(
+      extractCompressMediaNode({
+        documentMessage: { mimetype: "image/png", fileName: "shot.png", fileLength: 2048 },
+      }),
+      { kind: "image", mime: "image/png", fileLength: 2048, width: 0, height: 0, fileName: "shot.png" },
+    );
+    assert.deepEqual(
+      extractCompressMediaNode({
+        videoMessage: { mimetype: "video/mp4", fileLength: 5000, seconds: 15 },
+      }),
+      { kind: "video", mime: "video/mp4", fileLength: 5000, seconds: 15, ext: ".mp4", fileName: "" },
+    );
+    assert.deepEqual(
+      extractCompressMediaNode({
+        documentMessage: { mimetype: "video/quicktime", fileName: "clip.mov", fileLength: 8000 },
+      }),
+      { kind: "video", mime: "video/quicktime", fileLength: 8000, seconds: 0, ext: ".mov", fileName: "clip.mov" },
+    );
+    assert.deepEqual(
+      extractCompressMediaNode({
+        videoMessage: { mimetype: "video/mp4", fileLength: 999, gifPlayback: true },
+      }),
+      { kind: "gif", fileLength: 999 },
+    );
+    assert.deepEqual(
+      extractCompressMediaNode({
+        documentMessage: { mimetype: "image/gif", fileName: "loop.gif", fileLength: 888 },
+      }),
+      { kind: "gif", fileLength: 888 },
+    );
+    assert.equal(
+      extractCompressMediaNode({
+        documentMessage: { mimetype: "application/pdf", fileName: "doc.pdf", fileLength: 1000 },
+      }),
+      null,
+    );
+    assert.equal(
+      extractCompressMediaNode({
+        stickerMessage: { mimetype: "image/webp", fileLength: 500 },
+      }),
+      null,
+    );
+    console.log("✅ Index Test 17 passed: extractCompressMediaNode image/video/GIF checks");
   }
 }
 

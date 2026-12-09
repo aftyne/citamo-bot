@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node --watch-path=index.js --watch-path=downloader.js --watch-path=sticker.js --watch-path=pdf.js index.js",
     "start:prod": "node index.js",
-    "test": "node test-security.js && node test-pdf.js && node test-sound-sticker.js && node test-index.js && node test-sticker.js && node test-clip.js && node test-resize.js",
+    "test": "node test-security.js && node test-pdf.js && node test-sound-sticker.js && node test-index.js && node test-sticker.js && node test-clip.js && node test-resize.js && node test-compress.js",
     "test:dl": "node test-downloader.js"
   },
   "dependencies": {
