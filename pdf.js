@@ -1,13 +1,12 @@
 // pdf.js — Poppler (pdfinfo / pdftoppm) PDF-to-PNG conversion pipeline
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
   downloadSafeToFile,
   run,
   sanitizeFileName,
-  TEMP_ROOT,
   userError,
+  withJobDir,
 } from "./downloader.js";
 
 export const MAX_PDF_BYTES = 20 * 1024 * 1024;
@@ -173,12 +172,9 @@ export async function convertPdfToPngs({
   pageRange = null,
   allowLoopbackForTests = false,
 }) {
-  const jobDir = path.join(TEMP_ROOT, `pdf_${crypto.randomUUID()}`);
-  fs.mkdirSync(jobDir, { recursive: true });
-  const cleanup = () =>
-    fs.promises.rm(jobDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  return withJobDir("pdf", async (jobDir, cleanup) => {
+    const safeCleanup = () => cleanup().catch(() => {});
 
-  try {
     let inputPath;
     let rawBase = (fileName || "").replace(/\.pdf$/i, "");
 
@@ -198,12 +194,15 @@ export async function convertPdfToPngs({
 
     await assertPdfMagicBytes(inputPath);
 
-    const infoOut = await runPoppler("pdfinfo", [inputPath], PDFINFO_TIMEOUT_MS);
+    const initialInfoArgs = pageRange
+      ? [inputPath]
+      : ["-f", "1", "-l", String(MAX_PDF_PAGES), inputPath];
+    const infoOut = await runPoppler("pdfinfo", initialInfoArgs, PDFINFO_TIMEOUT_MS);
     const { totalPages, maxEdgePts } = parsePdfInfo(infoOut);
     const { start, end, truncated } = resolvePageRange(totalPages, pageRange);
 
     let effectiveMaxEdgePts = maxEdgePts;
-    if (start > 1 || end > 1) {
+    if (pageRange && (start > 1 || end > 1)) {
       const rangeInfoOut = await runPoppler(
         "pdfinfo",
         ["-f", String(start), "-l", String(end), inputPath],
@@ -256,10 +255,7 @@ export async function convertPdfToPngs({
       startPage: start,
       endPage: end,
       truncated,
-      cleanup,
+      cleanup: safeCleanup,
     };
-  } catch (err) {
-    await cleanup().catch(() => {});
-    throw err;
-  }
+  });
 }

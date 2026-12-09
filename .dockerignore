@@ -12,7 +12,5 @@ cookies.txt
 *.mp4
 *.part
 *.ytdl
-test-downloader.js
-test-pdf.js
-test-security.js
+test-*.js
 *.md

@@ -476,6 +476,70 @@ async function runTests() {
     assert.equal(fs.existsSync(overPath), false);
     console.log("✅ Index Test 12 passed: downloadMediaToFileCapped streaming, cap, & cleanup");
   }
+
+  // 13. downloadMediaToFileCapped handles ENOENT write-stream failure, timeout cleanup, & late stream destroy
+  {
+    const validTarget = {
+      message: { videoMessage: { url: "https://mmg.whatsapp.net/v/t62.7161-24/video" } },
+    };
+    const mockGetSock = async () => ({ updateMediaMessage: () => {} });
+
+    const missingParentPath = path.join(TEMP_ROOT, "nonexistent_parent_dir_xyz", "out.mp4");
+    await assert.rejects(
+      () =>
+        downloadMediaToFileCapped(validTarget, missingParentPath, 100, "Too large.", {
+          getSock: mockGetSock,
+          downloadStream: async () => Readable.from([Buffer.from("payload")]),
+        }),
+      (err) => err?.code === "ENOENT",
+    );
+
+    const stalledPath = path.join(TEMP_ROOT, "test_timeout_clip.mp4");
+    const stalled = new PassThrough();
+    await assert.rejects(
+      () =>
+        downloadMediaToFileCapped(validTarget, stalledPath, 100, "Too large.", {
+          getSock: mockGetSock,
+          downloadStream: async () => {
+            stalled.write(Buffer.from("partial"));
+            return stalled;
+          },
+          timeoutMs: 50,
+        }),
+      (err) => err?.isUserSafe === true && /timed out/i.test(err.message),
+    );
+    assert.equal(stalled.destroyed, true);
+    assert.equal(fs.existsSync(stalledPath), false);
+
+    const lateStreamA = new PassThrough();
+    await assert.rejects(
+      () =>
+        downloadMediaCapped(validTarget, 100, "Too large.", {
+          getSock: mockGetSock,
+          downloadStream: () => new Promise((r) => setTimeout(() => r(lateStreamA), 60)),
+          timeoutMs: 25,
+        }),
+      (err) => err?.isUserSafe === true && /timed out/i.test(err.message),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(lateStreamA.destroyed, true);
+
+    const lateStreamB = new PassThrough();
+    const lateFilePath = path.join(TEMP_ROOT, "test_late_clip.mp4");
+    await assert.rejects(
+      () =>
+        downloadMediaToFileCapped(validTarget, lateFilePath, 100, "Too large.", {
+          getSock: mockGetSock,
+          downloadStream: () => new Promise((r) => setTimeout(() => r(lateStreamB), 60)),
+          timeoutMs: 25,
+        }),
+      (err) => err?.isUserSafe === true && /timed out/i.test(err.message),
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(lateStreamB.destroyed, true);
+    assert.equal(fs.existsSync(lateFilePath), false);
+    console.log("✅ Index Test 13 passed: write-stream ENOENT safety, timeout cleanup, & late stream destroy");
+  }
 }
 
 runTests().catch((err) => {

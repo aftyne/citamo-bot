@@ -1,6 +1,8 @@
 // index.js — Baileys socket + .c / .cs / .csc / .cdl / .chelp (.menu) router (see .agents/skills/whatsapp-baileys-architect)
 import fs from "node:fs";
 import path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import makeWASocket, {
   useMultiFileAuthState,
@@ -229,6 +231,17 @@ function formatUserError(err, prefix, fallback) {
     : fallback;
 }
 
+async function replyError(msg, err, { logLabel, prefix, fallback }) {
+  const jid = msg.key.remoteJid;
+  console.error(`${logLabel}:`, safeLogUrl(err?.message || err));
+  await sendSafe(jid, { react: { text: "❌", key: msg.key } }).catch(() => {});
+  await sendSafe(
+    jid,
+    { text: formatUserError(err, prefix, fallback) },
+    { quoted: msg },
+  ).catch(() => {});
+}
+
 export async function withJobSlot(fn) {
   if (activeJobs >= MAX_CONCURRENT_JOBS) {
     if (waitQueue.length >= MAX_QUEUED_JOBS) {
@@ -279,15 +292,19 @@ export async function downloadMediaCapped(
   });
 
   try {
-    stream = await Promise.race([
-      downloadStream(
-        targetMsg,
-        "stream",
-        {},
-        { logger, reuploadRequest: sock.updateMediaMessage },
-      ),
-      timeoutPromise,
-    ]);
+    const streamPromise = downloadStream(
+      targetMsg,
+      "stream",
+      {},
+      { logger, reuploadRequest: sock.updateMediaMessage },
+    );
+    streamPromise.then(
+      (s) => {
+        if (timedOut) s?.destroy?.();
+      },
+      () => {},
+    );
+    stream = await Promise.race([streamPromise, timeoutPromise]);
     if (timedOut) {
       stream?.destroy();
       throw userError("Media download timed out. Resend the file and try again.");
@@ -351,63 +368,44 @@ export async function downloadMediaToFileCapped(
   });
 
   try {
-    stream = await Promise.race([
-      downloadStream(
-        targetMsg,
-        "stream",
-        {},
-        { logger, reuploadRequest: sock.updateMediaMessage },
-      ),
-      timeoutPromise,
-    ]);
+    const streamPromise = downloadStream(
+      targetMsg,
+      "stream",
+      {},
+      { logger, reuploadRequest: sock.updateMediaMessage },
+    );
+    streamPromise.then(
+      (s) => {
+        if (timedOut) s?.destroy?.();
+      },
+      () => {},
+    );
+    stream = await Promise.race([streamPromise, timeoutPromise]);
     if (timedOut) {
       stream?.destroy();
       throw userError("Media download timed out. Resend the file and try again.");
     }
 
-    outStream = fs.createWriteStream(destPath);
     let totalBytes = 0;
-    for await (const chunk of stream) {
-      if (timedOut) {
-        throw userError("Media download timed out. Resend the file and try again.");
-      }
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes > maxBytes) {
-        stream.destroy();
-        throw userError(limitMsg);
-      }
-      if (!outStream.write(buf)) {
-        await new Promise((resolve, reject) => {
-          const cleanupListeners = () => {
-            outStream.off("drain", onDrain);
-            outStream.off("error", onError);
-            outStream.off("close", onClose);
-          };
-          const onDrain = () => {
-            cleanupListeners();
-            resolve();
-          };
-          const onError = (e) => {
-            cleanupListeners();
-            reject(e);
-          };
-          const onClose = () => {
-            cleanupListeners();
-            reject(new Error("Write stream closed"));
-          };
-          outStream.once("drain", onDrain);
-          outStream.once("error", onError);
-          outStream.once("close", onClose);
-        });
-      }
-    }
-
-    await new Promise((resolve, reject) => {
-      outStream.once("finish", resolve);
-      outStream.once("error", reject);
-      outStream.end();
+    const limiter = new Transform({
+      transform(chunk, _encoding, cb) {
+        if (timedOut) {
+          cb(userError("Media download timed out. Resend the file and try again."));
+          return;
+        }
+        const len = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+        totalBytes += len;
+        if (totalBytes > maxBytes) {
+          stream.destroy();
+          cb(userError(limitMsg));
+          return;
+        }
+        cb(null, chunk);
+      },
     });
+
+    outStream = fs.createWriteStream(destPath);
+    await pipeline(stream, limiter, outStream);
     return totalBytes;
   } catch (err) {
     stream?.destroy();
@@ -918,11 +916,14 @@ async function startSock() {
             }
           } catch (err) {
             if (err?.code === "INVALID_RANGE_ORDER") {
-              sendSafe(
-                remoteJid,
-                { text: formatUserError(err, "Clip failed", "End time must be after start time.") },
-                { quoted: msg },
-              ).catch(() => {});
+              const { limited } = checkJobRateLimit(senderJid);
+              if (!limited) {
+                sendSafe(
+                  remoteJid,
+                  { text: formatUserError(err, "Clip failed", "End time must be after start time.") },
+                  { quoted: msg },
+                ).catch(() => {});
+              }
               continue;
             }
           }
@@ -1052,13 +1053,11 @@ async function handleCdlMenu(msg, menuKey, url) {
       title: info.title,
     });
   } catch (err) {
-    console.error(`Command .cdl menu failed for ${safeLogUrl(url)}:`, err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      { text: formatUserError(err, "Download failed", "Download failed. Check the link and try again.") },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: `Command .cdl menu failed for ${safeLogUrl(url)}`,
+      prefix: "Download failed",
+      fallback: "Download failed. Check the link and try again.",
+    });
   }
 }
 
@@ -1150,13 +1149,11 @@ async function handleCdlDownload(msg, format, url, preferredTitle = "", preResol
 
     await react("✅").catch(() => {});
   } catch (err) {
-    console.error(`Command .cdl (${format}) failed for ${safeLogUrl(url)}:`, err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      { text: formatUserError(err, "Download failed", "Download failed. Check the link and try again.") },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: `Command .cdl (${format}) failed for ${safeLogUrl(url)}`,
+      prefix: "Download failed",
+      fallback: "Download failed. Check the link and try again.",
+    });
   } finally {
     if (media?.cleanup) await media.cleanup();
   }
@@ -1224,13 +1221,11 @@ async function handleStickerCommand(msg, content, { crop, removeBg = false, url 
 
     await react("✅").catch(() => {});
   } catch (err) {
-    console.error(`Command .csc failed:`, err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      { text: formatUserError(err, "Sticker failed", "Sticker failed. Try a different image or link.") },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: "Command .csc failed",
+      prefix: "Sticker failed",
+      fallback: "Sticker failed. Try a different image or link.",
+    });
   }
 }
 
@@ -1254,19 +1249,11 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
   try {
     ({ crop, url, durationSec } = parseSoundStickerArgs(rawArgs));
   } catch (err) {
-    console.error("Command .cscs args failed:", err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      {
-        text: formatUserError(
-          err,
-          "Sound sticker failed",
-          "Sound sticker failed. Try a different file or link.",
-        ),
-      },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: "Command .cscs args failed",
+      prefix: "Sound sticker failed",
+      fallback: "Sound sticker failed. Try a different file or link.",
+    });
     return;
   }
 
@@ -1284,13 +1271,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
     if (visualInfo.fileLength > MAX_STICKER_BYTES) {
       throw userError("Media is over the 15 MB sticker limit.");
     }
-    pendingSoundStickers.set(menuKey, {
-      awaiting: "audio",
-      visualTargetMsg,
-      visualInfo,
-      crop,
-      durationSec,
-    });
     await sendSafe(
       jid,
       {
@@ -1298,19 +1278,19 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       },
       { quoted: msg },
     );
+    pendingSoundStickers.set(menuKey, {
+      awaiting: "audio",
+      visualTargetMsg,
+      visualInfo,
+      crop,
+      durationSec,
+    });
   }
 
   async function promptForVisual(audioTargetMsg, audioInfo) {
     if (audioInfo.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
       throw userError("Audio is over the 15 MB sound sticker limit.");
     }
-    pendingSoundStickers.set(menuKey, {
-      awaiting: "visual",
-      audioTargetMsg,
-      audioInfo,
-      crop,
-      durationSec,
-    });
     await sendSafe(
       jid,
       {
@@ -1318,6 +1298,13 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       },
       { quoted: msg },
     );
+    pendingSoundStickers.set(menuKey, {
+      awaiting: "visual",
+      audioTargetMsg,
+      audioInfo,
+      crop,
+      durationSec,
+    });
   }
 
   try {
@@ -1574,19 +1561,11 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
     // 9. Usage fallback
     await sendSafe(jid, { text: SOUND_STICKER_USAGE }, { quoted: msg }).catch(() => {});
   } catch (err) {
-    console.error("Command .cscs failed:", err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      {
-        text: formatUserError(
-          err,
-          "Sound sticker failed",
-          "Sound sticker failed. Try a different file or link.",
-        ),
-      },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: "Command .cscs failed",
+      prefix: "Sound sticker failed",
+      fallback: "Sound sticker failed. Try a different file or link.",
+    });
   }
 }
 
@@ -1640,19 +1619,11 @@ async function handleSoundStickerPair(msg, entry, { targetMsg, mediaInfo }) {
 
     await react("✅").catch(() => {});
   } catch (err) {
-    console.error("Command .cscs pair failed:", err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      {
-        text: formatUserError(
-          err,
-          "Sound sticker failed",
-          "Sound sticker failed. Try a different file or link.",
-        ),
-      },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: "Command .cscs pair failed",
+      prefix: "Sound sticker failed",
+      fallback: "Sound sticker failed. Try a different file or link.",
+    });
   }
 }
 
@@ -1718,13 +1689,11 @@ async function handleStickerToMediaCommand(msg, content, targetFormat) {
 
     await react("✅").catch(() => {});
   } catch (err) {
-    console.error(`Command .c${targetFormat} failed:`, err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      { text: formatUserError(err, "Conversion failed", "Conversion failed. Try again.") },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: `Command .c${targetFormat} failed`,
+      prefix: "Conversion failed",
+      fallback: "Conversion failed. Try again.",
+    });
   } finally {
     if (media?.cleanup) await media.cleanup();
   }
@@ -1761,13 +1730,11 @@ async function handleStatusCommand(msg, url) {
 
     await react("✅").catch(() => {});
   } catch (err) {
-    console.error(`Command .cs failed for ${safeLogUrl(url)}:`, err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      { text: formatUserError(err, "Download failed", "Download failed. Check the link and try again.") },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: `Command .cs failed for ${safeLogUrl(url)}`,
+      prefix: "Download failed",
+      fallback: "Download failed. Check the link and try again.",
+    });
   } finally {
     if (media?.cleanup) await media.cleanup();
   }
@@ -1781,13 +1748,11 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
   try {
     parsed = parsePdfArgs(rawArgs);
   } catch (err) {
-    console.error("Command .cpng args failed:", err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      { text: formatUserError(err, "PDF conversion failed", "PDF conversion failed. Try again.") },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: "Command .cpng args failed",
+      prefix: "PDF conversion failed",
+      fallback: "PDF conversion failed. Try again.",
+    });
     return;
   }
 
@@ -1887,13 +1852,11 @@ async function handlePdfToPngCommand(msg, content, rawArgs) {
 
     await react("✅").catch(() => {});
   } catch (err) {
-    console.error("Command .cpng failed:", err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      { text: formatUserError(err, "PDF conversion failed", "PDF conversion failed. Try again.") },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: "Command .cpng failed",
+      prefix: "PDF conversion failed",
+      fallback: "PDF conversion failed. Try again.",
+    });
   } finally {
     if (result?.cleanup) await result.cleanup();
   }
@@ -1907,13 +1870,11 @@ async function handleClipCommand(msg, content, menuKey, rawArgs = []) {
   try {
     parsed = parseClipArgs(rawArgs);
   } catch (err) {
-    console.error("Command .cclip args failed:", err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      { text: formatUserError(err, "Clip failed", "Invalid time range. Examples: `0:10-0:30`, `0:10 +20s`, or `0:10-`.") },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: "Command .cclip args failed",
+      prefix: "Clip failed",
+      fallback: "Invalid time range. Examples: `0:10-0:30`, `0:10 +20s`, or `0:10-`.",
+    });
     return;
   }
 
@@ -1956,11 +1917,6 @@ async function handleClipCommand(msg, content, menuKey, rawArgs = []) {
         if (videoInfo.fileLength > MAX_CLIP_INPUT_BYTES) {
           throw userError("Video is over the 50 MB clip limit.");
         }
-        pendingClips.set(menuKey, {
-          source: "media",
-          targetMsg,
-          mediaInfo: videoInfo,
-        });
         await sendSafe(
           jid,
           {
@@ -1971,6 +1927,11 @@ async function handleClipCommand(msg, content, menuKey, rawArgs = []) {
           },
           { quoted: msg },
         );
+        pendingClips.set(menuKey, {
+          source: "media",
+          targetMsg,
+          mediaInfo: videoInfo,
+        });
         return;
       }
 
@@ -1979,10 +1940,6 @@ async function handleClipCommand(msg, content, menuKey, rawArgs = []) {
       if (info.isCarousel) {
         throw userError("Only video links can be clipped.");
       }
-      pendingClips.set(menuKey, {
-        source: "url",
-        url: parsed.url,
-      });
       await sendSafe(
         jid,
         {
@@ -1993,15 +1950,17 @@ async function handleClipCommand(msg, content, menuKey, rawArgs = []) {
         },
         { quoted: msg },
       );
+      pendingClips.set(menuKey, {
+        source: "url",
+        url: parsed.url,
+      });
       return;
     } catch (err) {
-      console.error("Command .cclip prompt failed:", err.message);
-      await react("❌").catch(() => {});
-      await sendSafe(
-        jid,
-        { text: formatUserError(err, "Clip failed", "Clip failed. Check the video or link and try again.") },
-        { quoted: msg },
-      ).catch(() => {});
+      await replyError(msg, err, {
+        logLabel: "Command .cclip prompt failed",
+        prefix: "Clip failed",
+        fallback: "Clip failed. Check the video or link and try again.",
+      });
       return;
     }
   }
@@ -2073,13 +2032,11 @@ async function executeClipJob(msg, sourceSpec, range) {
 
     await react("✅").catch(() => {});
   } catch (err) {
-    console.error("Command .cclip failed:", err.message);
-    await react("❌").catch(() => {});
-    await sendSafe(
-      jid,
-      { text: formatUserError(err, "Clip failed", "Clip failed. Check the video or link and try again.") },
-      { quoted: msg },
-    ).catch(() => {});
+    await replyError(msg, err, {
+      logLabel: "Command .cclip failed",
+      prefix: "Clip failed",
+      fallback: "Clip failed. Check the video or link and try again.",
+    });
   } finally {
     if (media?.cleanup) {
       await media.cleanup();

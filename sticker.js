@@ -1,5 +1,4 @@
 // sticker.js — WhatsApp 512x512 WebP sticker pipeline with size-stepping & EXIF metadata
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import webp from 'node-webpmux';
@@ -12,9 +11,9 @@ import {
   isPinterestUrl,
   resolvePinterestMedia,
   run,
-  TEMP_ROOT,
   UNSAFE_FFMPEG_FORMATS,
   userError,
+  withJobDir,
 } from './downloader.js';
 
 const MAX_FETCH_BYTES = 15 * 1024 * 1024; // 15 MB download ceiling
@@ -41,20 +40,16 @@ const WA_DIRECT_PATH_REGEX = /^\/(?!\/)[^\s@\\]+$/;
 export const SOUND_STICKER_AUDIO = Symbol('soundStickerAudio');
 export const SOUND_STICKER_EMOJI = Symbol('soundStickerEmoji');
 
-/**
- * Validate that a WhatsApp media message's `url` and/or `directPath` point only
- * to an HTTPS `*.whatsapp.net` host (no credentials, non-standard ports, or `@` authority bypasses).
- */
-export function assertValidWhatsAppMediaTarget(targetMsg) {
-  const msg = targetMsg?.message || targetMsg;
-  const media =
-    msg?.imageMessage ||
-    msg?.videoMessage ||
-    msg?.audioMessage ||
-    msg?.stickerMessage ||
-    msg?.documentMessage;
+const WA_MEDIA_TARGET_FIELDS = [
+  'imageMessage',
+  'videoMessage',
+  'audioMessage',
+  'stickerMessage',
+  'documentMessage',
+];
 
-  if (!media || (!media.url && !media.directPath)) {
+function validateWhatsAppMediaNode(media) {
+  if (!media.url && !media.directPath) {
     throw userError('Invalid or untrusted WhatsApp media link.');
   }
 
@@ -86,8 +81,25 @@ export function assertValidWhatsAppMediaTarget(targetMsg) {
       throw userError('Invalid or untrusted WhatsApp media link.');
     }
   }
+}
 
-  return media;
+/**
+ * Validate that a WhatsApp media message's `url` and/or `directPath` point only
+ * to an HTTPS `*.whatsapp.net` host (no credentials, non-standard ports, or `@` authority bypasses).
+ */
+export function assertValidWhatsAppMediaTarget(targetMsg) {
+  const msg = targetMsg?.message || targetMsg;
+  const mediaNodes = WA_MEDIA_TARGET_FIELDS.map((field) => msg?.[field]).filter(Boolean);
+
+  if (mediaNodes.length === 0) {
+    throw userError('Invalid or untrusted WhatsApp media link.');
+  }
+
+  for (const media of mediaNodes) {
+    validateWhatsAppMediaNode(media);
+  }
+
+  return mediaNodes[0];
 }
 
 /**
@@ -205,17 +217,29 @@ async function probeStickerMedia(filePath, mimeHint = '', { skipHeaderCheck = fa
     ext === '.webm';
 
   if (!hintAnimated && (lowerMime === 'image/webp' || ext === '.webp')) {
+    let fd = null;
     try {
-      const fd = await fs.promises.open(filePath, 'r');
-      const buf = Buffer.alloc(64);
-      const { bytesRead } = await fd.read(buf, 0, 64, 0);
-      await fd.close();
+      fd = await fs.promises.open(filePath, 'r');
+      const buf = Buffer.alloc(512);
+      const { bytesRead } = await fd.read(buf, 0, 512, 0);
       const headerSlice = buf.subarray(0, bytesRead);
-      if (headerSlice.includes(Buffer.from('ANIM')) || headerSlice.includes(Buffer.from('ANMF'))) {
+      const hasVp8xAnimBit =
+        headerSlice.length >= 21 &&
+        headerSlice.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        headerSlice.subarray(8, 12).toString('ascii') === 'WEBP' &&
+        headerSlice.subarray(12, 16).toString('ascii') === 'VP8X' &&
+        (headerSlice[20] & 0x02) !== 0;
+      if (
+        hasVp8xAnimBit ||
+        headerSlice.includes(Buffer.from('ANIM')) ||
+        headerSlice.includes(Buffer.from('ANMF'))
+      ) {
         hintAnimated = true;
       }
     } catch {
       // fall through
+    } finally {
+      await fd?.close().catch(() => {});
     }
   }
 
@@ -245,19 +269,27 @@ async function probeStickerMedia(filePath, mimeHint = '', { skipHeaderCheck = fa
   }
 
   const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
-  const videoStream = streams.find((s) => s.codec_type === 'video');
-  const width = Number(videoStream?.width || 0);
-  const height = Number(videoStream?.height || 0);
-  if (!videoStream || width <= 0 || height <= 0) {
+  const videoStreams = streams.filter((s) => s.codec_type === 'video');
+  if (videoStreams.length === 0) {
     throw userError('Unsupported or unreadable media file.');
   }
-  if (
-    width > MAX_STICKER_INPUT_EDGE ||
-    height > MAX_STICKER_INPUT_EDGE ||
-    width * height > MAX_STICKER_INPUT_PIXELS
-  ) {
-    throw userError('Image is too large (max 8192px or 32 MP).');
+  for (const vs of videoStreams) {
+    const w = Number(vs?.width || 0);
+    const h = Number(vs?.height || 0);
+    if (w <= 0 || h <= 0) {
+      throw userError('Unsupported or unreadable media file.');
+    }
+    if (
+      w > MAX_STICKER_INPUT_EDGE ||
+      h > MAX_STICKER_INPUT_EDGE ||
+      w * h > MAX_STICKER_INPUT_PIXELS
+    ) {
+      throw userError('Image is too large (max 8192px or 32 MP).');
+    }
   }
+  const videoStream = videoStreams[0];
+  const width = Number(videoStream.width);
+  const height = Number(videoStream.height);
 
   const pixFmt = String(videoStream?.pix_fmt || '').toLowerCase();
   const hasAlpha = /(?:rgba|bgra|argb|abgr|yuva|pal8|ya8|ya16|gbrap)/i.test(pixFmt);
@@ -833,102 +865,101 @@ export async function createSticker({
   packName = 'Citamo Bot',
   author = 'citamo-bot',
 } = {}) {
-  const jobDir = path.join(TEMP_ROOT, `sticker_${crypto.randomUUID()}`);
-  fs.mkdirSync(jobDir, { recursive: true });
+  return withJobDir('sticker', async (jobDir, cleanup) => {
+    try {
+      let inputPath;
+      let animated = isAnimated === true;
+      let probe;
 
-  try {
-    let inputPath;
-    let animated = isAnimated === true;
-    let probe;
-
-    if (buffer) {
-      const normMime = (mime || '').split(';')[0].trim().toLowerCase();
-      const safeExt = ext || ALLOWED_IMAGE_MIMES.get(normMime) || (normMime.startsWith('video/') ? '.mp4' : '.bin');
-      inputPath = path.join(jobDir, `input${safeExt}`);
-      await fs.promises.writeFile(inputPath, buffer);
-      probe = await probeStickerMedia(inputPath, normMime);
-      if (!animated) animated = probe.isAnimated;
-    } else if (url) {
-      const fetched = await fetchImageFromUrl(url, jobDir, 0);
-      inputPath = fetched.inputPath;
-      probe = await probeStickerMedia(inputPath, fetched.contentType);
-      animated = probe.isAnimated;
-    } else {
-      throw userError('Send an image, GIF, or image link.');
-    }
-
-    const outputPath = path.join(jobDir, 'sticker.webp');
-    if (removeBg) {
-      if (animated) {
-        throw userError('`nobg` only works on static images.');
-      }
-
-      let targetW;
-      let targetH;
-      let decodeFilter;
-      if (crop) {
-        targetW = 512;
-        targetH = 512;
-        decodeFilter = CROP_FILTER;
+      if (buffer) {
+        const normMime = (mime || '').split(';')[0].trim().toLowerCase();
+        const safeExt = ext || ALLOWED_IMAGE_MIMES.get(normMime) || (normMime.startsWith('video/') ? '.mp4' : '.bin');
+        inputPath = path.join(jobDir, `input${safeExt}`);
+        await fs.promises.writeFile(inputPath, buffer);
+        probe = await probeStickerMedia(inputPath, normMime);
+        if (!animated) animated = probe.isAnimated;
+      } else if (url) {
+        const fetched = await fetchImageFromUrl(url, jobDir, 0);
+        inputPath = fetched.inputPath;
+        probe = await probeStickerMedia(inputPath, fetched.contentType);
+        animated = probe.isAnimated;
       } else {
-        const scale = Math.min(512 / probe.width, 512 / probe.height);
-        targetW = Math.max(1, Math.min(512, Math.round(probe.width * scale)));
-        targetH = Math.max(1, Math.min(512, Math.round(probe.height * scale)));
-        decodeFilter = `scale=${targetW}:${targetH},format=rgba`;
+        throw userError('Send an image, GIF, or image link.');
       }
 
-      const rawInPath = path.join(jobDir, 'nobg_in.rgba');
-      await run(
-        'ffmpeg',
-        [
-          '-y',
-          ...FFMPEG_THREAD_ARGS,
-          ...FFMPEG_SAFE_INPUT_PROTOCOLS,
-          '-i', inputPath,
-          '-vf', decodeFilter,
-          '-vframes', '1',
-          '-f', 'rawvideo',
-          '-pix_fmt', 'rgba',
-          rawInPath,
-        ],
-        STICKER_FFMPEG_TIMEOUT_MS,
-      );
+      const outputPath = path.join(jobDir, 'sticker.webp');
+      if (removeBg) {
+        if (animated) {
+          throw userError('`nobg` only works on static images.');
+        }
 
-      const rgba = await fs.promises.readFile(rawInPath);
-      if (rgba.length !== targetW * targetH * 4) {
-        throw userError('Unsupported or unreadable media file.');
-      }
+        let targetW;
+        let targetH;
+        let decodeFilter;
+        if (crop) {
+          targetW = 512;
+          targetH = 512;
+          decodeFilter = CROP_FILTER;
+        } else {
+          const scale = Math.min(512 / probe.width, 512 / probe.height);
+          targetW = Math.max(1, Math.min(512, Math.round(probe.width * scale)));
+          targetH = Math.max(1, Math.min(512, Math.round(probe.height * scale)));
+          decodeFilter = `scale=${targetW}:${targetH},format=rgba`;
+        }
 
-      const bgRes = removeSolidBackgroundRgba(rgba, targetW, targetH);
-      if (!bgRes.skippedAlreadyTransparent) {
-        const rawOutPath = path.join(jobDir, 'nobg_out.rgba');
-        await fs.promises.writeFile(rawOutPath, rgba);
-        await convertToStickerWebp(rawOutPath, outputPath, {
-          isAnimated: false,
+        const rawInPath = path.join(jobDir, 'nobg_in.rgba');
+        await run(
+          'ffmpeg',
+          [
+            '-y',
+            ...FFMPEG_THREAD_ARGS,
+            ...FFMPEG_SAFE_INPUT_PROTOCOLS,
+            '-i', inputPath,
+            '-vf', decodeFilter,
+            '-vframes', '1',
+            '-f', 'rawvideo',
+            '-pix_fmt', 'rgba',
+            rawInPath,
+          ],
+          STICKER_FFMPEG_TIMEOUT_MS,
+        );
+
+        const rgba = await fs.promises.readFile(rawInPath);
+        if (rgba.length !== targetW * targetH * 4) {
+          throw userError('Unsupported or unreadable media file.');
+        }
+
+        const bgRes = removeSolidBackgroundRgba(rgba, targetW, targetH);
+        if (!bgRes.skippedAlreadyTransparent) {
+          const rawOutPath = path.join(jobDir, 'nobg_out.rgba');
+          await fs.promises.writeFile(rawOutPath, rgba);
+          await convertToStickerWebp(rawOutPath, outputPath, {
+            isAnimated: false,
+            crop,
+            rawRgbaSize: { width: targetW, height: targetH },
+          });
+        } else {
+          await convertToStickerWebp(inputPath, outputPath, { isAnimated: false, crop });
+        }
+      } else {
+        await convertToStickerWebp(inputPath, outputPath, {
+          isAnimated: animated,
           crop,
-          rawRgbaSize: { width: targetW, height: targetH },
+          denoise: animated && !probe.hasAlpha,
         });
-      } else {
-        await convertToStickerWebp(inputPath, outputPath, { isAnimated: false, crop });
       }
-    } else {
-      await convertToStickerWebp(inputPath, outputPath, {
-        isAnimated: animated,
-        crop,
-        denoise: animated && !probe.hasAlpha,
-      });
-    }
 
-    const rawWebp = await fs.promises.readFile(outputPath);
-    const finalBuffer = await addStickerExif(rawWebp, { packName, author });
-    const maxBytes = (animated ? 500 : 100) * 1024;
-    if (finalBuffer.length > maxBytes) {
-      throw userError('Sticker is too large for WhatsApp (max 100 KB static, 500 KB animated). Try a shorter clip.');
+      const rawWebp = await fs.promises.readFile(outputPath);
+      const finalBuffer = await addStickerExif(rawWebp, { packName, author });
+      const maxBytes = (animated ? 500 : 100) * 1024;
+      if (finalBuffer.length > maxBytes) {
+        throw userError('Sticker is too large for WhatsApp (max 100 KB static, 500 KB animated). Try a shorter clip.');
+      }
+      return finalBuffer;
+    } finally {
+      await cleanup().catch(() => {});
     }
-    return finalBuffer;
-  } finally {
-    await fs.promises.rm(jobDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
-  }
+  });
 }
 
 /**
@@ -949,12 +980,9 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     throw userError(`Unsupported target format: ${targetFormat}`);
   }
 
-  const jobDir = path.join(TEMP_ROOT, `st2media_${crypto.randomUUID()}`);
-  fs.mkdirSync(jobDir, { recursive: true });
-  const cleanup = () =>
-    fs.promises.rm(jobDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+  return withJobDir('st2media', async (jobDir, cleanup) => {
+    const safeCleanup = () => cleanup().catch(() => {});
 
-  try {
     const img = new webp.Image();
     await img.load(stickerBuffer);
 
@@ -989,7 +1017,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
         filePath: outputPng,
         mimetype: 'image/png',
         isGifPlayback: false,
-        cleanup,
+        cleanup: safeCleanup,
       };
     }
 
@@ -1106,12 +1134,9 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
       filePath: outputMp4,
       mimetype: 'video/mp4',
       isGifPlayback: targetFormat === 'gif',
-      cleanup,
+      cleanup: safeCleanup,
     };
-  } catch (err) {
-    await cleanup();
-    throw err;
-  }
+  });
 }
 
 /**
@@ -1281,115 +1306,114 @@ export async function createSoundSticker({
   }
   const requestedDurationSec = Math.min(maxDurationSec, SOUND_STICKER_MAX_DURATION_SEC);
 
-  const jobDir = path.join(TEMP_ROOT, `soundsticker_${crypto.randomUUID()}`);
-  fs.mkdirSync(jobDir, { recursive: true });
+  return withJobDir('soundsticker', async (jobDir, cleanup) => {
+    try {
+      let resolvedVisualPath;
+      let animated = visualIsAnimated === true;
+      let resolvedVisualMime = (visualMime || '').split(';')[0].trim().toLowerCase();
 
-  try {
-    let resolvedVisualPath;
-    let animated = visualIsAnimated === true;
-    let resolvedVisualMime = (visualMime || '').split(';')[0].trim().toLowerCase();
-
-    if (visualPath) {
-      resolvedVisualPath = visualPath;
-    } else if (visualBuffer) {
-      const safeExt =
-        visualExt ||
-        ALLOWED_IMAGE_MIMES.get(resolvedVisualMime) ||
-        (resolvedVisualMime.startsWith('video/') ? '.mp4' : '.bin');
-      resolvedVisualPath = path.join(jobDir, `visual${safeExt}`);
-      await fs.promises.writeFile(resolvedVisualPath, visualBuffer);
-    } else if (visualUrl) {
-      const fetched = await fetchImageFromUrl(visualUrl, jobDir, 0);
-      resolvedVisualPath = fetched.inputPath;
-      if (fetched.contentType) resolvedVisualMime = fetched.contentType;
-    } else {
-      throw userError('Send an image, GIF, or video for the sticker.');
-    }
-
-    let resolvedAudioPath;
-    if (sameVideoSource) {
-      resolvedAudioPath = resolvedVisualPath;
-    } else if (audioPath) {
-      resolvedAudioPath = audioPath;
-    } else if (audioBuffer) {
-      const normAudioMime = (audioMime || '').split(';')[0].trim().toLowerCase();
-      const safeAudioExt =
-        audioExt ||
-        ALLOWED_AUDIO_MIMES.get(normAudioMime) ||
-        (normAudioMime.startsWith('video/') ? '.mp4' : '.bin');
-      resolvedAudioPath = path.join(jobDir, `audio${safeAudioExt}`);
-      await fs.promises.writeFile(resolvedAudioPath, audioBuffer);
-    } else {
-      throw userError('Send a voice note, audio file, or video with sound.');
-    }
-
-    // Reject dangerous playlist/concat headers on BOTH inputs before running ffprobe
-    await assertSafeLocalMediaHeader(resolvedVisualPath);
-    if (!sameVideoSource) {
-      await assertSafeLocalMediaHeader(resolvedAudioPath);
-    }
-
-    const visualProbe = await probeStickerMedia(resolvedVisualPath, resolvedVisualMime, {
-      skipHeaderCheck: true,
-    });
-    if (!animated) {
-      animated = visualProbe.isAnimated;
-    }
-
-    const webpPath = path.join(jobDir, 'sticker.webp');
-    const oggPath = path.join(jobDir, 'audio.ogg');
-
-    const audioProbe = sameVideoSource
-      ? null
-      : await probeAudioStream(resolvedAudioPath, { skipHeaderCheck: true });
-    const hasAudio = sameVideoSource ? visualProbe.hasAudio : audioProbe.hasAudio;
-    if (!hasAudio) {
-      const err = userError('This media has no audio track.');
-      err.code = 'NO_AUDIO';
-      throw err;
-    }
-
-    const clampToSource = (sourceDur) =>
-      sourceDur > 0 ? Number(Math.min(requestedDurationSec, sourceDur).toFixed(3)) : requestedDurationSec;
-    const visualDurationSec = animated ? clampToSource(visualProbe.audioDurationSec) : requestedDurationSec;
-    const audioDurationSec = clampToSource(sameVideoSource ? visualProbe.audioDurationSec : audioProbe.durationSec);
-
-    const encodeVisual = async () => {
-      await convertToStickerWebp(resolvedVisualPath, webpPath, {
-        isAnimated: animated,
-        crop,
-        maxDurationSec: visualDurationSec,
-        denoise: animated && !visualProbe.hasAlpha,
-      });
-      const rawWebp = await fs.promises.readFile(webpPath);
-      const finalWebpBuffer = await addStickerExif(rawWebp, { packName, author });
-      const maxBytes = (animated ? 500 : 100) * 1024;
-      if (finalWebpBuffer.length > maxBytes) {
-        throw userError('Sticker is too large for WhatsApp (max 100 KB static, 500 KB animated). Try a shorter clip.');
+      if (visualPath) {
+        resolvedVisualPath = visualPath;
+      } else if (visualBuffer) {
+        const safeExt =
+          visualExt ||
+          ALLOWED_IMAGE_MIMES.get(resolvedVisualMime) ||
+          (resolvedVisualMime.startsWith('video/') ? '.mp4' : '.bin');
+        resolvedVisualPath = path.join(jobDir, `visual${safeExt}`);
+        await fs.promises.writeFile(resolvedVisualPath, visualBuffer);
+      } else if (visualUrl) {
+        const fetched = await fetchImageFromUrl(visualUrl, jobDir, 0);
+        resolvedVisualPath = fetched.inputPath;
+        if (fetched.contentType) resolvedVisualMime = fetched.contentType;
+      } else {
+        throw userError('Send an image, GIF, or video for the sticker.');
       }
-      return finalWebpBuffer;
-    };
 
-    const [visualResult, audioResult] = await Promise.allSettled([
-      encodeVisual(),
-      convertToSoundStickerAudio(resolvedAudioPath, oggPath, {
-        maxDurationSec: audioDurationSec,
-        skipProbe: true,
-      }),
-    ]);
-    if (visualResult.status === 'rejected') throw visualResult.reason;
-    if (audioResult.status === 'rejected') throw audioResult.reason;
-    const finalWebpBuffer = visualResult.value;
-    const { seconds } = audioResult.value;
-    const finalAudioBuffer = await fs.promises.readFile(oggPath);
+      let resolvedAudioPath;
+      if (sameVideoSource) {
+        resolvedAudioPath = resolvedVisualPath;
+      } else if (audioPath) {
+        resolvedAudioPath = audioPath;
+      } else if (audioBuffer) {
+        const normAudioMime = (audioMime || '').split(';')[0].trim().toLowerCase();
+        const safeAudioExt =
+          audioExt ||
+          ALLOWED_AUDIO_MIMES.get(normAudioMime) ||
+          (normAudioMime.startsWith('video/') ? '.mp4' : '.bin');
+        resolvedAudioPath = path.join(jobDir, `audio${safeAudioExt}`);
+        await fs.promises.writeFile(resolvedAudioPath, audioBuffer);
+      } else {
+        throw userError('Send a voice note, audio file, or video with sound.');
+      }
 
-    return {
-      stickerBuffer: finalWebpBuffer,
-      audioBuffer: finalAudioBuffer,
-      audioSeconds: seconds,
-      isAnimated: animated,
-    };
-  } finally {
-    await fs.promises.rm(jobDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
-  }
+      // Reject dangerous playlist/concat headers on BOTH inputs before running ffprobe
+      await assertSafeLocalMediaHeader(resolvedVisualPath);
+      if (!sameVideoSource) {
+        await assertSafeLocalMediaHeader(resolvedAudioPath);
+      }
+
+      const visualProbe = await probeStickerMedia(resolvedVisualPath, resolvedVisualMime, {
+        skipHeaderCheck: true,
+      });
+      if (!animated) {
+        animated = visualProbe.isAnimated;
+      }
+
+      const webpPath = path.join(jobDir, 'sticker.webp');
+      const oggPath = path.join(jobDir, 'audio.ogg');
+
+      const audioProbe = sameVideoSource
+        ? null
+        : await probeAudioStream(resolvedAudioPath, { skipHeaderCheck: true });
+      const hasAudio = sameVideoSource ? visualProbe.hasAudio : audioProbe.hasAudio;
+      if (!hasAudio) {
+        const err = userError('This media has no audio track.');
+        err.code = 'NO_AUDIO';
+        throw err;
+      }
+
+      const clampToSource = (sourceDur) =>
+        sourceDur > 0 ? Number(Math.min(requestedDurationSec, sourceDur).toFixed(3)) : requestedDurationSec;
+      const visualDurationSec = animated ? clampToSource(visualProbe.audioDurationSec) : requestedDurationSec;
+      const audioDurationSec = clampToSource(sameVideoSource ? visualProbe.audioDurationSec : audioProbe.durationSec);
+
+      const encodeVisual = async () => {
+        await convertToStickerWebp(resolvedVisualPath, webpPath, {
+          isAnimated: animated,
+          crop,
+          maxDurationSec: visualDurationSec,
+          denoise: animated && !visualProbe.hasAlpha,
+        });
+        const rawWebp = await fs.promises.readFile(webpPath);
+        const finalWebpBuffer = await addStickerExif(rawWebp, { packName, author });
+        const maxBytes = (animated ? 500 : 100) * 1024;
+        if (finalWebpBuffer.length > maxBytes) {
+          throw userError('Sticker is too large for WhatsApp (max 100 KB static, 500 KB animated). Try a shorter clip.');
+        }
+        return finalWebpBuffer;
+      };
+
+      const [visualResult, audioResult] = await Promise.allSettled([
+        encodeVisual(),
+        convertToSoundStickerAudio(resolvedAudioPath, oggPath, {
+          maxDurationSec: audioDurationSec,
+          skipProbe: true,
+        }),
+      ]);
+      if (visualResult.status === 'rejected') throw visualResult.reason;
+      if (audioResult.status === 'rejected') throw audioResult.reason;
+      const finalWebpBuffer = visualResult.value;
+      const { seconds } = audioResult.value;
+      const finalAudioBuffer = await fs.promises.readFile(oggPath);
+
+      return {
+        stickerBuffer: finalWebpBuffer,
+        audioBuffer: finalAudioBuffer,
+        audioSeconds: seconds,
+        isAnimated: animated,
+      };
+    } finally {
+      await cleanup().catch(() => {});
+    }
+  });
 }

@@ -1,5 +1,6 @@
 // test-security.js — offline security regression suite (F1, F4, F6, F7)
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -333,6 +334,65 @@ async function runTests() {
       await fs.promises.rm(tmpDir, { recursive: true, force: true });
     }
     console.log("✅ Security Test 10 passed: probeCodecs & createSticker fail closed cleanly");
+  }
+
+  // 11. Multi-media protobuf bypass, percent-encoded NSFW path, & dual-stream decompression bomb
+  {
+    assert.throws(
+      () =>
+        assertValidWhatsAppMediaTarget({
+          message: {
+            imageMessage: { url: "https://mmg.whatsapp.net/v/t62.7118-24/safe" },
+            documentMessage: { url: "https://grabify.link/evil" },
+          },
+        }),
+      (err) => err?.isUserSafe === true && /untrusted WhatsApp media/i.test(err.message),
+    );
+
+    for (const encodedNsfw of [
+      "https://www.reddit.com/r/n%73fw/comments/1",
+      "https://www.reddit.com/%68entai/post",
+    ]) {
+      await assert.rejects(
+        () => assertSafePublicUrl(encodedNsfw),
+        (err) => err?.isUserSafe === true && /NSFW or age-restricted/i.test(err.message),
+        `Expected percent-encoded NSFW block for ${encodedNsfw}`,
+      );
+    }
+
+    const hasFfmpeg = await new Promise((resolve) => {
+      execFile("ffmpeg", ["-version"], { windowsHide: true }, (err) => resolve(!err));
+    });
+    if (hasFfmpeg) {
+      const bombDir = path.join(TEMP_ROOT, `sec_bomb_${crypto.randomUUID()}`);
+      fs.mkdirSync(bombDir, { recursive: true });
+      try {
+        const dualPath = path.join(bombDir, "dual.mkv");
+        await new Promise((resolve, reject) => {
+          execFile(
+            "ffmpeg",
+            [
+              "-y",
+              "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.1",
+              "-f", "lavfi", "-i", "color=c=red:s=9000x16:d=0.1",
+              "-map", "0:v",
+              "-map", "1:v",
+              "-c:v", "png",
+              dualPath,
+            ],
+            { windowsHide: true },
+            (err) => (err ? reject(err) : resolve()),
+          );
+        });
+        await assert.rejects(
+          () => probeCodecs(dualPath),
+          (err) => err?.isUserSafe === true && /too large/i.test(err.message),
+        );
+      } finally {
+        await fs.promises.rm(bombDir, { recursive: true, force: true });
+      }
+    }
+    console.log("✅ Security Test 11 passed: multi-media target, percent-encoded NSFW, & dual-stream cap");
   }
 }
 
