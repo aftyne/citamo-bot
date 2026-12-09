@@ -1,4 +1,3 @@
-// pdf.js — Poppler (pdfinfo / pdftoppm) PDF-to-PNG conversion pipeline
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -18,9 +17,6 @@ const PDFTOPPM_TIMEOUT_MS = 60_000;
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 5;
 
-/**
- * Parse `.cpng` order-independent arguments: optional `img` flag, page/range (`N` or `N-M`), and URL.
- */
 export function parsePdfArgs(tokens = []) {
   let asImage = false;
   let url = null;
@@ -49,9 +45,6 @@ export function parsePdfArgs(tokens = []) {
   return { asImage, url, pageRange };
 }
 
-/**
- * Extract total page count and largest page dimension (in points) from `pdfinfo` output.
- */
 export function parsePdfInfo(stdout = "") {
   const pagesMatch = String(stdout).match(/^Pages:\s*(\d+)/im);
   const totalPages = pagesMatch ? Number(pagesMatch[1]) : 0;
@@ -65,9 +58,6 @@ export function parsePdfInfo(stdout = "") {
   return { totalPages, maxEdgePts };
 }
 
-/**
- * Validate or compute default 1-based page bounds against the PDF's total page count.
- */
 export function resolvePageRange(totalPages, pageRange = null) {
   if (!Number.isInteger(totalPages) || totalPages < 1) {
     throw userError("Could not read pages from this PDF.");
@@ -92,9 +82,6 @@ export function resolvePageRange(totalPages, pageRange = null) {
   };
 }
 
-/**
- * Verify that the file starts with a `%PDF-` signature within its first 1 KB.
- */
 export async function assertPdfMagicBytes(filePath) {
   const fd = await fs.promises.open(filePath, "r");
   try {
@@ -108,9 +95,6 @@ export async function assertPdfMagicBytes(filePath) {
   }
 }
 
-/**
- * Download a public PDF URL safely with redirect SSRF checks and a 20 MB streaming ceiling.
- */
 export async function fetchPdfFromUrl(url, jobDir, { allowLoopbackForTests = false } = {}) {
   const dl = await downloadSafeToFile(url, {
     destPath: path.join(jobDir, "input.pdf"),
@@ -140,9 +124,7 @@ export async function fetchPdfFromUrl(url, jobDir, { allowLoopbackForTests = fal
     if (rawBase && rawBase !== "/") {
       baseName = rawBase.replace(/\.pdf$/i, "") || "document";
     }
-  } catch {
-    // keep default baseName
-  }
+  } catch {}
 
   return { inputPath: dl.destPath, baseName };
 }
@@ -162,9 +144,6 @@ async function runPoppler(cmd, args, timeoutMs) {
   }
 }
 
-/**
- * Convert a PDF buffer or public URL into high-quality PNG files in an isolated temp folder.
- */
 export async function convertPdfToPngs({
   buffer,
   url,

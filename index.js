@@ -1,4 +1,3 @@
-// index.js — Baileys socket + .c / .cs / .csc / .cdl / .chelp (.menu) router (see .agents/skills/whatsapp-baileys-architect)
 import fs from "node:fs";
 import path from "node:path";
 import { Transform } from "node:stream";
@@ -64,10 +63,10 @@ const JOB_COOLDOWN_MS = 5_000;
 const MAX_COOLDOWN_ENTRIES = 500;
 const RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
-const MENU_TTL_MS = 120_000; // 2-minute TTL for .cdl interactive selection menus
-const CLIP_TTL_MS = 120_000; // 2-minute TTL for .cclip interactive range prompts
-const SOUND_STICKER_TTL_MS = 120_000; // 2-minute TTL for .cscs 2-step pairing prompts
-const HELP_COOLDOWN_MS = 10_000; // 10-second per-chat cooldown for .chelp / .menu
+const MENU_TTL_MS = 120_000;
+const CLIP_TTL_MS = 120_000;
+const SOUND_STICKER_TTL_MS = 120_000;
+const HELP_COOLDOWN_MS = 10_000;
 const MAX_SENT_IDS = 200;
 const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc"]);
 const C_USAGE = "Usage: `.c <url>` to download an HD video or carousel.";
@@ -107,14 +106,11 @@ Sites: YouTube, TikTok, Instagram, Facebook, X, Reddit, Pinterest, SoundCloud.`;
 
 const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || "warn" });
 
-// Fix #3: Module-level active socket reference updated across reconnects
 let activeSock = null;
 
-// Fix #6: Lightweight in-memory FIFO concurrency semaphore
 let activeJobs = 0;
 const waitQueue = [];
 
-// Self-message loop guard: bounded Set of message IDs sent by the bot
 const sentMessageIds = new Set();
 
 function rememberSentId(id) {
@@ -126,9 +122,6 @@ function rememberSentId(id) {
   }
 }
 
-/**
- * Bounded Map with per-entry TTL expiration and oldest-entry eviction.
- */
 export function createBoundedTtlMap({ maxSize, ttlMs, onExpire } = {}) {
   const store = new Map();
 
@@ -172,13 +165,11 @@ export function createBoundedTtlMap({ maxSize, ttlMs, onExpire } = {}) {
   };
 }
 
-// Per-chat cooldown store for .chelp / .menu keyed by `remoteJid`
 const helpCooldowns = createBoundedTtlMap({
   maxSize: MAX_COOLDOWN_ENTRIES,
   ttlMs: HELP_COOLDOWN_MS,
 });
 
-// Bounded per-sender cooldown store for heavy media/PDF commands
 const jobCooldowns = createBoundedTtlMap({
   maxSize: MAX_COOLDOWN_ENTRIES,
   ttlMs: JOB_COOLDOWN_MS,
@@ -196,19 +187,16 @@ function checkJobRateLimit(senderJid) {
   return { limited: false, shouldWarn: false };
 }
 
-// Pending .cdl interactive menus keyed by `${remoteJid}_${senderJid}`
 const pendingCdlMenus = createBoundedTtlMap({
   maxSize: MAX_PENDING_MENUS,
   ttlMs: MENU_TTL_MS,
 });
 
-// Pending .cclip interactive range prompts keyed by `${remoteJid}_${senderJid}`
 const pendingClips = createBoundedTtlMap({
   maxSize: MAX_PENDING_CLIPS,
   ttlMs: CLIP_TTL_MS,
 });
 
-// Pending .cscs 2-step pairing prompts keyed by `${remoteJid}_${senderJid}`
 const pendingSoundStickers = createBoundedTtlMap({
   maxSize: MAX_PENDING_SOUND_STICKERS,
   ttlMs: SOUND_STICKER_TTL_MS,
@@ -427,10 +415,7 @@ export async function downloadMediaToFileCapped(
   }
 }
 
-/**
- * Wait briefly if activeSock is mid-reconnect so in-flight jobs don't fail
- * when a brief Wi-Fi blip swaps the socket instance.
- */
+// Wait briefly while activeSock swaps during a reconnect.
 async function getReadySock(timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -439,9 +424,7 @@ async function getReadySock(timeoutMs = 15_000) {
       try {
         await sock.waitForSocketOpen();
         if (activeSock === sock) return sock;
-      } catch {
-        // Socket closed while waiting; loop and wait for replacement socket
-      }
+      } catch {}
     }
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -506,9 +489,6 @@ async function sendSoundStickerSafe(
   return fullMsg;
 }
 
-/**
- * Inspect an unwrapped message payload and return audio-compatible media info if present.
- */
 function extractAudioMediaNode(unwrapped) {
   if (!unwrapped) return null;
   if (unwrapped.audioMessage) {
@@ -555,9 +535,6 @@ const STICKER_DOC_EXT_MIME_MAP = {
   jpeg: "image/jpeg",
 };
 
-/**
- * Inspect an unwrapped message payload and return sticker-compatible media info if present.
- */
 export function extractStickerMediaNode(unwrapped) {
   if (!unwrapped) return null;
   if (unwrapped.imageMessage) {
@@ -598,9 +575,6 @@ export function extractStickerMediaNode(unwrapped) {
   return null;
 }
 
-/**
- * Inspect an unwrapped message payload and return document metadata with a PDF flag.
- */
 function extractPdfDocumentNode(unwrapped) {
   const doc = unwrapped?.documentMessage;
   if (!doc) return null;
@@ -625,9 +599,6 @@ const CLIP_DOC_EXT_MAP = new Map([
   [".3gp", "video/3gpp"],
 ]);
 
-/**
- * Inspect an unwrapped message payload and return clip-compatible video metadata (rejecting GIFs).
- */
 export function extractClipVideoNode(unwrapped) {
   if (!unwrapped) return null;
   if (unwrapped.videoMessage) {
@@ -821,14 +792,14 @@ async function startSock() {
   });
 
   sock.ev.on("messages.upsert", ({ messages, type }) => {
-    if (sock !== activeSock || type !== "notify") return; // ignore stale socket & history sync
+    if (sock !== activeSock || type !== "notify") return; // Ignore stale socket and history sync.
     for (const msg of messages) {
       if (!msg.message || msg.key.remoteJid === "status@broadcast") continue;
 
-      // Self-message loop guard: ignore messages sent by the bot itself
+      // Ignore messages sent by the bot itself.
       if (msg.key?.id && sentMessageIds.has(msg.key.id)) continue;
 
-      // Unwrap ephemeral / disappearing, viewOnce, and documentWithCaption wrappers
+      // Unwrap ephemeral, viewOnce, and documentWithCaption wrappers.
       const content = extractMessageContent(msg.message);
       if (!content) continue;
 
@@ -846,7 +817,7 @@ async function startSock() {
       const trimmed = text.trim();
       const choice = trimmed.toLowerCase();
 
-      // Check 2-step .cscs pairing replies BEFORE dropping uncaptioned media messages
+      // Handle 2-step .cscs replies before dropping uncaptioned media messages.
       if (pendingSoundStickers.has(menuKey)) {
         if (choice === "cancel" || choice === "batal") {
           pendingSoundStickers.delete(menuKey);
@@ -881,7 +852,6 @@ async function startSock() {
 
       if (!trimmed) continue;
 
-      // Check if user is replying to an active .cdl menu (`1`, `2`, `mp4`, `mp3`, `img`)
       if (
         pendingCdlMenus.has(menuKey) &&
         (choice === "1" || choice === "2" || choice === "mp4" || choice === "mp3" || choice === "img")
@@ -896,7 +866,6 @@ async function startSock() {
         continue;
       }
 
-      // Check if user is replying to an active .cclip range prompt
       if (pendingClips.has(menuKey)) {
         if (choice === "cancel" || choice === "batal") {
           pendingClips.delete(menuKey);
@@ -930,7 +899,6 @@ async function startSock() {
         }
       }
 
-      // Check for .chelp or .menu command (with 10s per-chat cooldown)
       if (choice === ".chelp" || choice === ".menu") {
         const now = Date.now();
         const existingHelp = helpCooldowns.get(remoteJid);
@@ -1002,13 +970,11 @@ async function startSock() {
         const arg2 = tokens[2];
         const lowerArg1 = arg1?.toLowerCase();
 
-        // Direct shortcut mode: `.cdl mp4 <url>` or `.cdl mp3 <url>`
         if ((lowerArg1 === "mp4" || lowerArg1 === "mp3") && arg2 && /^https?:\/\//i.test(arg2)) {
           handleCdlDownload(msg, lowerArg1, arg2).catch((e) =>
             console.error(".cdl direct handler error:", e),
           );
         } else if (arg1 && /^https?:\/\//i.test(arg1)) {
-          // Interactive 2-step menu mode: `.cdl <url>`
           handleCdlMenu(msg, menuKey, arg1).catch((e) =>
             console.error(".cdl menu prompt error:", e),
           );
@@ -1028,7 +994,7 @@ async function handleCdlMenu(msg, menuKey, url) {
   try {
     const info = await withJobSlot(() => probeMediaInfo(url));
 
-    // Photo-only post with no audio track: skip the MP4/MP3 menu and send photo(s) immediately
+    // Photo-only post without audio: skip the MP4/MP3 menu and send immediately.
     if (info.isCarousel && !info.hasAudio) {
       const preResolvedMeta = info.slideUrls?.length
         ? { slideUrls: info.slideUrls, audioUrl: null, canonicalUrl: url }
@@ -1163,15 +1129,12 @@ async function handleStickerCommand(msg, content, { crop, removeBg = false, url 
   const jid = msg.key.remoteJid;
   const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
 
-  // Resolve media source in priority order:
-  // Case A: Direct media message with `.csc` caption
   let targetMsg = null;
   let mediaInfo = extractStickerMediaNode(content);
   if (mediaInfo) {
     targetMsg = { key: msg.key, message: content };
   }
 
-  // Case B: Replied / Tagged / Quoted media message
   if (!targetMsg) {
     const quoted = getQuotedContext(msg, content);
     if (quoted) {
@@ -1182,7 +1145,6 @@ async function handleStickerCommand(msg, content, { crop, removeBg = false, url 
     }
   }
 
-  // Case C: Direct image/GIF URL (.csc <url>)
   if (!targetMsg && !url) {
     await sendSafe(jid, { text: STICKER_USAGE }, { quoted: msg }).catch(() => {});
     return;
@@ -1308,7 +1270,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
   }
 
   try {
-    // 1. Direct visual + Quoted audio (e.g. reply to voice note with captioned image `.cscs`)
     if (directVisual && quotedAudio) {
       if (directVisual.fileLength > MAX_STICKER_BYTES) {
         throw userError("Media is over the 15 MB sticker limit.");
@@ -1340,7 +1301,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       return;
     }
 
-    // 2 & 3. Direct or quoted non-GIF video (extracts both animated sticker & sound)
     const directVideoMatch = Boolean(directVisual && content.videoMessage && !content.videoMessage.gifPlayback);
     const quotedVideoMatch = Boolean(
       !directVisual && !url && quotedVisual && unwrappedQuoted?.videoMessage && !unwrappedQuoted.videoMessage.gifPlayback,
@@ -1391,7 +1351,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       return;
     }
 
-    // 4. URL + Quoted audio (e.g. reply `.cscs <image/video-url>` to voice note/audio)
     if (!directVisual && quotedAudio && url) {
       if (quotedAudio.fileLength > MAX_SOUND_STICKER_AUDIO_BYTES) {
         throw userError("Audio is over the 15 MB sound sticker limit.");
@@ -1451,7 +1410,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       return;
     }
 
-    // 5. Quoted visual + URL audio (e.g. reply `.cscs <audio/video-url>` to an image/sticker)
     if (!directVisual && quotedVisual && url) {
       if (quotedVisual.fileLength > MAX_STICKER_BYTES) {
         throw userError("Media is over the 15 MB sticker limit.");
@@ -1490,7 +1448,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       return;
     }
 
-    // 6. Standalone URL (`.cscs [crop] <video-url>`)
     if (!directVisual && !quotedVisual && !quotedAudio && url) {
       await react("⏳").catch(() => {});
       let vidMedia;
@@ -1542,7 +1499,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       return;
     }
 
-    // 7. 2-step visual first (image, GIF, or sticker)
     if (directVisual || quotedVisual) {
       const visualTargetMsg = directVisual ? directTargetMsg : quotedTargetMsg;
       const visualInfo = directVisual || quotedVisual;
@@ -1550,7 +1506,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       return;
     }
 
-    // 8. 2-step audio first (reply to voice note / audio file with `.cscs`)
     if (directAudio || quotedAudio) {
       const audioTargetMsg = directAudio ? directTargetMsg : quotedTargetMsg;
       const audioInfo = directAudio || quotedAudio;
@@ -1558,7 +1513,6 @@ async function handleSoundStickerCommand(msg, content, menuKey, rawArgs = []) {
       return;
     }
 
-    // 9. Usage fallback
     await sendSafe(jid, { text: SOUND_STICKER_USAGE }, { quoted: msg }).catch(() => {});
   } catch (err) {
     await replyError(msg, err, {
@@ -1878,7 +1832,6 @@ async function handleClipCommand(msg, content, menuKey, rawArgs = []) {
     return;
   }
 
-  // Resolve input source in priority order: direct attached video > quoted/replied video > URL
   let targetMsg = null;
   let videoInfo = extractClipVideoNode(content);
   if (videoInfo) {

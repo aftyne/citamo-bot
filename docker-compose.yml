@@ -9,7 +9,7 @@ services:
     init: true
     user: "1000:1000"
 
-    # Zero inbound ports — WhatsApp Baileys and yt-dlp are outbound-only.
+    # Zero inbound ports: WhatsApp Baileys and yt-dlp are outbound-only.
     # Isolated network so this container can NEVER reach your web apps or databases.
     networks:
       - citamo_net

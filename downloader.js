@@ -1,4 +1,3 @@
-// downloader.js — thin facade re-exporting the public yt-dlp / ffmpeg / SSRF pipeline API
 export {
   ALLOWED_MEDIA_DOMAINS,
   assertSafeContentMetadata,

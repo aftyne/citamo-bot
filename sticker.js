@@ -1,4 +1,3 @@
-// sticker.js — WhatsApp 512x512 WebP sticker pipeline with size-stepping & EXIF metadata
 import fs from 'node:fs';
 import path from 'node:path';
 import webp from 'node-webpmux';
@@ -16,15 +15,15 @@ import {
   withJobDir,
 } from './downloader.js';
 
-const MAX_FETCH_BYTES = 15 * 1024 * 1024; // 15 MB download ceiling
+const MAX_FETCH_BYTES = 15 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 5;
-const STATIC_MAX_BYTES = 98 * 1024; // < 100 KB target for static stickers
+const STATIC_MAX_BYTES = 98 * 1024;
 const ANIMATED_MAX_BYTES = 495_000; // < 500 KB (decimal & binary) with EXIF headroom
 const ANIMATED_TARGET_MIN_BYTES = 465_000; // Stop binary search early once within ~94% of budget
-const ANIMATED_SEARCH_BUDGET_MS = 28_000; // Cap refinement time to protect VPS CPU & timeouts
-export const MAX_STICKER_CONVERT_BYTES = 2 * 1024 * 1024; // 2 MB max input sticker size for .cimg/.cvid/.cgif
-export const MAX_SOUND_STICKER_AUDIO_BYTES = 15 * 1024 * 1024; // 15 MB incoming audio ceiling
+const ANIMATED_SEARCH_BUDGET_MS = 28_000;
+export const MAX_STICKER_CONVERT_BYTES = 2 * 1024 * 1024;
+export const MAX_SOUND_STICKER_AUDIO_BYTES = 15 * 1024 * 1024;
 const SOUND_STICKER_AUDIO_MAX_BYTES = 900 * 1024; // < ~983 KB / 1 MB WhatsApp sound-sticker audio limit
 export const SOUND_STICKER_DEFAULT_DURATION_SEC = 6;
 export const SOUND_STICKER_MAX_DURATION_SEC = 10;
@@ -83,10 +82,6 @@ function validateWhatsAppMediaNode(media) {
   }
 }
 
-/**
- * Validate that a WhatsApp media message's `url` and/or `directPath` point only
- * to an HTTPS `*.whatsapp.net` host (no credentials, non-standard ports, or `@` authority bypasses).
- */
 export function assertValidWhatsAppMediaTarget(targetMsg) {
   const msg = targetMsg?.message || targetMsg;
   const mediaNodes = WA_MEDIA_TARGET_FIELDS.map((field) => msg?.[field]).filter(Boolean);
@@ -102,10 +97,7 @@ export function assertValidWhatsAppMediaTarget(targetMsg) {
   return mediaNodes[0];
 }
 
-/**
- * Idempotently patch Baileys `proto.Message.encode` so StickerMessages tagged with
- * `[SOUND_STICKER_AUDIO]` serialize inside WhatsApp's field 134 wrapper with nested audio (field 26).
- */
+// Patch proto.Message.encode so tagged stickers wrap nested audio in field 134.
 export function installSoundStickerProtoPatch(proto) {
   if (!proto?.Message?.encode || proto.Message.encode._isSoundStickerPatched) return;
   const originalEncode = proto.Message.encode.bind(proto.Message);
@@ -197,11 +189,6 @@ const FIT_FILTER =
 const CROP_FILTER =
   'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,format=rgba';
 
-/**
- * Single-pass safe media probe for sticker inputs: checks playlist/concat headers,
- * rejects unsafe FFmpeg demuxers, enforces 8192px / 32 MP decompression-bomb caps,
- * and returns animation + audio stream metadata.
- */
 async function probeStickerMedia(filePath, mimeHint = '', { skipHeaderCheck = false } = {}) {
   if (!skipHeaderCheck) {
     await assertSafeLocalMediaHeader(filePath);
@@ -236,9 +223,7 @@ async function probeStickerMedia(filePath, mimeHint = '', { skipHeaderCheck = fa
       ) {
         hintAnimated = true;
       }
-    } catch {
-      // fall through
-    } finally {
+    } catch {} finally {
       await fd?.close().catch(() => {});
     }
   }
@@ -312,10 +297,6 @@ async function probeStickerMedia(filePath, mimeHint = '', { skipHeaderCheck = fa
   };
 }
 
-/**
- * Safely fetch an image/GIF from an http(s) URL with a 15s timeout and 15 MB ceiling.
- * @returns {Promise<{ inputPath: string, contentType: string }>}
- */
 export async function fetchImageFromUrl(
   url,
   jobDir,
@@ -432,10 +413,6 @@ function buildAnimatedFilter(innerSize, crop, fps, denoise = false) {
     : `${prefix},scale=${innerSize}:${innerSize}:force_original_aspect_ratio=decrease,scale=512:512:force_original_aspect_ratio=decrease:flags=bilinear,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
 }
 
-/**
- * Convert an image or short clip into a 512x512 WhatsApp WebP sticker,
- * stepping down encoding quality to respect <100 KB (static) or <500 KB (animated).
- */
 export async function convertToStickerWebp(
   inputPath,
   outputPath,
@@ -476,7 +453,6 @@ export async function convertToStickerWebp(
     return outputPath;
   }
 
-  // Animated pipeline (< 500 KB ceiling); balanced tiers + binary search q toward ~465-495 KB
   const tiers =
     maxDurationSec <= 6
       ? [
@@ -525,7 +501,6 @@ export async function convertToStickerWebp(
     return size;
   };
 
-  // Fast path: try top tier at maxQ; if it fits in 1 pass, return immediately
   const firstSize = await encodePass(maxDurationSec, tiers[0], tiers[0].maxQ);
   if (firstSize <= ANIMATED_MAX_BYTES) {
     return outputPath;
@@ -538,7 +513,6 @@ export async function convertToStickerWebp(
   let high = 0;
   let lastWrittenIsBest = false;
 
-  // Phase A: find the highest-fidelity tier that fits at its clean minQ floor
   const startIdx = firstSize > 1_800_000 ? 1 : 0;
   for (let i = startIdx; i < tiers.length; i++) {
     const tier = tiers[i];
@@ -557,7 +531,6 @@ export async function convertToStickerWebp(
     }
   }
 
-  // Phase B: binary-search q upward within selectedTier toward ~465-495 KB
   if (selectedTier) {
     const deadline = Date.now() + ANIMATED_SEARCH_BUDGET_MS;
     let steps = 0;
@@ -581,7 +554,6 @@ export async function convertToStickerWebp(
     return outputPath;
   }
 
-  // Phase C: extreme-noise fallback if even the lowest full-duration tier exceeded 495 KB
   const fallbackTier = tiers[tiers.length - 1];
   const maxFloor = Math.floor(maxDurationSec - 0.01);
   const minFallbackDur = Math.min(Math.floor(maxDurationSec), 5) || 1;
@@ -594,9 +566,6 @@ export async function convertToStickerWebp(
   return outputPath;
 }
 
-/**
- * Inject WhatsApp Sticker Pack EXIF metadata into a WebP buffer via node-webpmux.
- */
 export async function addStickerExif(
   webpBuffer,
   {
@@ -631,9 +600,6 @@ export async function addStickerExif(
   return img.save(null);
 }
 
-/**
- * Parse `.csc` order-independent arguments: optional `crop`, optional `nobg`, and URL.
- */
 export function parseStickerArgs(tokens = []) {
   let crop = false;
   let removeBg = false;
@@ -653,17 +619,13 @@ export function parseStickerArgs(tokens = []) {
   return { crop, removeBg, url };
 }
 
-/**
- * Remove a uniform solid background in-place on an RGBA buffer via edge-connected flood-fill,
- * leaving interior pixels matching the border color untouched and feathering 1px edges.
- */
 export function removeSolidBackgroundRgba(rgba, width, height) {
   const pixelCount = width * height;
   if (!rgba || rgba.length < pixelCount * 4 || width < 1 || height < 1) {
     throw userError('Unsupported or unreadable media file.');
   }
 
-  // Keep existing transparency intact (for example a PNG sent as a Document)
+  // Keep existing transparency intact (e.g. PNG sent as a document).
   let semiTransparentCount = 0;
   for (let i = 3; i < pixelCount * 4; i += 4) {
     if (rgba[i] < 250) semiTransparentCount += 1;
@@ -682,7 +644,7 @@ export function removeSolidBackgroundRgba(rgba, width, height) {
     if (width > 1) borderIndices.push(y * width + (width - 1));
   }
 
-  // Bucket border pixels into 4-bit quantized RGB bins to locate the dominant background color
+  // Quantize border pixels to 4-bit RGB buckets to find the dominant background color.
   const buckets = new Map();
   let topBucket = null;
   for (let i = 0; i < borderIndices.length; i++) {
@@ -816,7 +778,7 @@ export function removeSolidBackgroundRgba(rgba, width, height) {
     );
   }
 
-  // 1px soft edge feathering on remaining pixels bordering removed background
+  // 1px soft edge feathering on pixels bordering removed background.
   for (let y = 0; y < height; y++) {
     const rowOffset = y * width;
     for (let x = 0; x < width; x++) {
@@ -849,11 +811,6 @@ export function removeSolidBackgroundRgba(rgba, width, height) {
   };
 }
 
-/**
- * Full sticker job pipeline with guaranteed `./temp/sticker_<jobId>/` cleanup.
- * Accepts either `{ buffer, mime, ext, isAnimated, crop, removeBg }` or `{ url, crop, removeBg }`.
- * @returns {Promise<Buffer>} Final WebP sticker buffer with WhatsApp EXIF
- */
 export async function createSticker({
   buffer = null,
   mime = '',
@@ -962,13 +919,7 @@ export async function createSticker({
   });
 }
 
-/**
- * Convert a WhatsApp WebP sticker buffer into a static PNG ('img'), H.264 MP4 ('vid'),
- * or looping MP4 GIF ('gif') using node-webpmux to unpack ANIM/ANMF chunks safely.
- * @param {Buffer} stickerBuffer
- * @param {'img' | 'vid' | 'gif'} targetFormat
- * @returns {Promise<{ filePath: string, mimetype: string, isGifPlayback: boolean, cleanup: () => Promise<void> }>}
- */
+// Unpack ANIM/ANMF chunks via node-webpmux because ffmpeg demuxers fail on animated WebP.
 export async function convertStickerToMedia(stickerBuffer, targetFormat) {
   if (!Buffer.isBuffer(stickerBuffer) || stickerBuffer.length === 0) {
     throw userError('Could not read that sticker.');
@@ -1096,7 +1047,7 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     try {
       await run('ffmpeg', encodeArgs, STICKER_FFMPEG_TIMEOUT_MS);
     } catch {
-      // Fallback: decode single-frame WebPs to PNG if mixed VP8/VP8L chunks fail in concat demuxer
+      // Decode single-frame WebPs to PNG when mixed VP8/VP8L chunks fail in concat demuxer.
       let frameCursor = 0;
       let aborted = false;
       const frameWorker = async () => {
@@ -1139,10 +1090,6 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
   });
 }
 
-/**
- * Probe whether a media file contains an audio stream and its duration in seconds.
- * @returns {Promise<{ hasAudio: boolean, durationSec: number }>}
- */
 export async function probeAudioStream(filePath, { skipHeaderCheck = false } = {}) {
   if (!skipHeaderCheck) {
     await assertSafeLocalMediaHeader(filePath);
@@ -1185,9 +1132,6 @@ export async function probeAudioStream(filePath, { skipHeaderCheck = false } = {
   }
 }
 
-/**
- * Parse `.cscs` order-independent arguments: optional `crop`, optional duration (`1`-`10` / `1s`-`10s`), and URL.
- */
 export function parseSoundStickerArgs(tokens = []) {
   let crop = false;
   let url = null;
@@ -1214,10 +1158,6 @@ export function parseSoundStickerArgs(tokens = []) {
   return { crop, url, durationSec };
 }
 
-/**
- * Transcode an audio or video source's first audio stream into WhatsApp-compatible
- * Ogg/Opus (`audio/ogg; codecs=opus`) capped under `SOUND_STICKER_AUDIO_MAX_BYTES`.
- */
 export async function convertToSoundStickerAudio(
   inputPath,
   outputPath,
@@ -1278,12 +1218,6 @@ export async function convertToSoundStickerAudio(
   throw userError('Audio is too large for a sound sticker. Try a shorter clip.');
 }
 
-/**
- * Build a WhatsApp Sound Sticker pair (512x512 WebP with EXIF + Ogg/Opus audio).
- * Validates media headers, demuxers, pixel dimensions, and audio presence upfront,
- * then encodes visual and audio in parallel when they come from separate sources.
- * @returns {Promise<{ stickerBuffer: Buffer, audioBuffer: Buffer, audioSeconds: number, isAnimated: boolean }>}
- */
 export async function createSoundSticker({
   visualBuffer = null,
   visualMime = '',
@@ -1346,7 +1280,6 @@ export async function createSoundSticker({
         throw userError('Send a voice note, audio file, or video with sound.');
       }
 
-      // Reject dangerous playlist/concat headers on BOTH inputs before running ffprobe
       await assertSafeLocalMediaHeader(resolvedVisualPath);
       if (!sameVideoSource) {
         await assertSafeLocalMediaHeader(resolvedAudioPath);
