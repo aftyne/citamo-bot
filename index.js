@@ -20,7 +20,10 @@ import pino from "pino";
 import qrcode from "qrcode-terminal";
 import {
   MAX_CLIP_INPUT_BYTES,
+  MAX_RESIZE_BYTES,
   buildClipCaption,
+  buildResizeCaption,
+  buildResizeMenuText,
   clipLocalVideo,
   downloadAndClipUrl,
   downloadVideo,
@@ -30,8 +33,12 @@ import {
   isPinterestUrl,
   killActiveChildren,
   parseClipArgs,
+  parseResizeArgs,
+  parseResizePromptReply,
+  probeImageForResize,
   probeMediaInfo,
   redactUrlCredentials,
+  resizeImage,
   TEMP_ROOT,
   userError,
   withJobDir,
@@ -58,6 +65,7 @@ const MAX_CONCURRENT_JOBS = 2;
 const MAX_QUEUED_JOBS = 10;
 const MAX_PENDING_MENUS = 100;
 const MAX_PENDING_CLIPS = 100;
+const MAX_PENDING_RESIZES = 100;
 const MAX_PENDING_SOUND_STICKERS = 100;
 const JOB_COOLDOWN_MS = 5_000;
 const MAX_COOLDOWN_ENTRIES = 500;
@@ -65,10 +73,11 @@ const RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
 const MENU_TTL_MS = 120_000;
 const CLIP_TTL_MS = 120_000;
+const RESIZE_TTL_MS = 120_000;
 const SOUND_STICKER_TTL_MS = 120_000;
 const HELP_COOLDOWN_MS = 10_000;
 const MAX_SENT_IDS = 200;
-const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc"]);
+const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc", ".crs"]);
 const C_USAGE = "Usage: `.c <url>` to download an HD video or carousel.";
 const CS_USAGE =
   "Usage: `.cs <url>` to download a Status-ready HD video (auto-splits over 60s).";
@@ -84,6 +93,8 @@ const CDL_USAGE =
   "Usage: `.cdl <url>` for the format menu, or `.cdl mp4 <url>` / `.cdl mp3 <url>`.";
 const PDF_USAGE =
   "Usage: Reply to or caption a PDF with `.cpng`, or send `.cpng <url>`. Optional: page range (`1-5`) or `img`.";
+const RESIZE_USAGE =
+  "Usage: Reply to or caption an image with `.crs`, or send `.crs <url>`. Optional: percentage (`5-99%`) or `img`.";
 const HELP_TEXT = `*Citamo Bot commands*
 
 *Video & audio*
@@ -99,7 +110,8 @@ const HELP_TEXT = `*Citamo Bot commands*
 \`.cimg\`: Sticker to PNG _(reply)_
 \`.cvid\` / \`.cgif\`: Animated sticker to MP4 or GIF _(reply)_
 
-*PDF* _(reply, caption, or URL)_
+*Images & PDF* _(reply, caption, or URL)_
+\`.crs [5-99%] [img] [url]\`: Resize image by percentage
 \`.cpng [pages] [img] [url]\`: PDF to PNG
 
 Sites: YouTube, TikTok, Instagram, Facebook, X, Reddit, Pinterest, SoundCloud.`;
@@ -195,6 +207,11 @@ const pendingCdlMenus = createBoundedTtlMap({
 const pendingClips = createBoundedTtlMap({
   maxSize: MAX_PENDING_CLIPS,
   ttlMs: CLIP_TTL_MS,
+});
+
+const pendingResizes = createBoundedTtlMap({
+  maxSize: MAX_PENDING_RESIZES,
+  ttlMs: RESIZE_TTL_MS,
 });
 
 const pendingSoundStickers = createBoundedTtlMap({
@@ -635,6 +652,52 @@ export function extractClipVideoNode(unwrapped) {
   return null;
 }
 
+export function extractResizeImageNode(unwrapped) {
+  if (!unwrapped) return null;
+  if (unwrapped.imageMessage) {
+    return {
+      kind: "image",
+      mime: unwrapped.imageMessage.mimetype || "image/jpeg",
+      fileLength: Number(unwrapped.imageMessage.fileLength || 0),
+      width: Number(unwrapped.imageMessage.width || 0),
+      height: Number(unwrapped.imageMessage.height || 0),
+      fileName: "",
+    };
+  }
+  if (unwrapped.videoMessage?.gifPlayback) {
+    return {
+      kind: "gif",
+      fileLength: Number(unwrapped.videoMessage.fileLength || 0),
+    };
+  }
+  if (unwrapped.documentMessage) {
+    const doc = unwrapped.documentMessage;
+    const rawMime = (doc.mimetype || "").split(";")[0].trim().toLowerCase();
+    const fileName = doc.fileName || "";
+    if (rawMime === "image/gif" || /\.gif$/i.test(fileName)) {
+      return {
+        kind: "gif",
+        fileLength: Number(doc.fileLength || 0),
+      };
+    }
+    const extMatch = fileName.match(/\.(png|webp|jpe?g)$/i);
+    const extMime = extMatch ? STICKER_DOC_EXT_MIME_MAP[extMatch[1].toLowerCase()] : null;
+    const allowedMime =
+      (rawMime !== "image/gif" ? STICKER_DOC_MIME_MAP[rawMime] : null) || extMime;
+    if (allowedMime) {
+      return {
+        kind: "image",
+        mime: allowedMime,
+        fileLength: Number(doc.fileLength || 0),
+        width: 0,
+        height: 0,
+        fileName,
+      };
+    }
+  }
+  return null;
+}
+
 export function getQuotedContext(msg, content = extractMessageContent(msg?.message)) {
   if (!content) return null;
   const contextInfo =
@@ -754,7 +817,7 @@ async function startSock() {
       activeSock = sock;
       reconnectAttempt = 0;
       startHeartbeat();
-      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .cclip, .csc, .cscs, .cdl, .cpng, and .chelp");
+      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .cclip, .crs, .csc, .cscs, .cdl, .cpng, and .chelp");
     }
     if (connection === "close") {
       activeSock = null;
@@ -899,6 +962,42 @@ async function startSock() {
         }
       }
 
+      if (pendingResizes.has(menuKey)) {
+        if (choice === "cancel" || choice === "batal") {
+          pendingResizes.delete(menuKey);
+          sendSafe(remoteJid, { text: "Resize cancelled." }, { quoted: msg }).catch(() => {});
+          continue;
+        }
+        if (!trimmed.startsWith(".")) {
+          const entry = pendingResizes.get(menuKey);
+          const reply = parseResizePromptReply(trimmed, { awaitingCustom: entry.awaitingCustom });
+          if (reply.kind === "custom") {
+            handleResizeCustomPrompt(msg, menuKey, entry, reply.asImage).catch((e) =>
+              console.error(".crs custom prompt error:", e),
+            );
+            continue;
+          }
+          if (reply.kind === "resize") {
+            pendingResizes.delete(menuKey);
+            executeResizeJob(msg, entry, reply.percent, entry.asImage || reply.asImage).catch((e) =>
+              console.error(".crs prompt error:", e),
+            );
+            continue;
+          }
+          if (reply.kind === "invalid_percent") {
+            const { limited } = checkJobRateLimit(senderJid);
+            if (!limited) {
+              sendSafe(
+                remoteJid,
+                { text: `Resize failed: ${reply.message}` },
+                { quoted: msg },
+              ).catch(() => {});
+            }
+            continue;
+          }
+        }
+      }
+
       if (choice === ".chelp" || choice === ".menu") {
         const now = Date.now();
         const existingHelp = helpCooldowns.get(remoteJid);
@@ -964,6 +1063,10 @@ async function startSock() {
       } else if (cmd === ".cclip" || cmd === ".cc") {
         handleClipCommand(msg, content, menuKey, tokens.slice(1)).catch((e) =>
           console.error(`${cmd} handler error:`, e),
+        );
+      } else if (cmd === ".crs") {
+        handleResizeCommand(msg, content, menuKey, tokens.slice(1)).catch((e) =>
+          console.error(".crs handler error:", e),
         );
       } else if (cmd === ".cdl") {
         const arg1 = tokens[1];
@@ -1996,6 +2099,202 @@ async function executeClipJob(msg, sourceSpec, range) {
     } else if (earlyCleanup) {
       await earlyCleanup().catch(() => {});
     }
+  }
+}
+
+async function handleResizeCustomPrompt(msg, menuKey, entry, asImage) {
+  const jid = msg.key.remoteJid;
+  await sendSafe(
+    jid,
+    {
+      text: "Reply with a percentage from 5% to 99% (for example `60%`).\n_Reply `cancel` to stop. Expires in 2 minutes._",
+    },
+    { quoted: msg },
+  );
+  pendingResizes.set(menuKey, {
+    ...entry,
+    asImage: entry.asImage || asImage,
+    awaitingCustom: true,
+  });
+}
+
+async function handleResizeCommand(msg, content, menuKey, rawArgs = []) {
+  const jid = msg.key.remoteJid;
+  const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
+
+  let parsed;
+  try {
+    parsed = parseResizeArgs(rawArgs);
+  } catch (err) {
+    await replyError(msg, err, {
+      logLabel: "Command .crs args failed",
+      prefix: "Resize failed",
+      fallback: "Invalid option. Use a percentage from 5% to 99%, optional `img`, and an optional link.",
+    });
+    return;
+  }
+
+  let targetMsg = null;
+  let mediaInfo = extractResizeImageNode(content);
+  if (mediaInfo) {
+    targetMsg = { key: msg.key, message: content };
+  }
+
+  if (!targetMsg) {
+    const quoted = getQuotedContext(msg, content);
+    if (quoted) {
+      const quotedInfo = extractResizeImageNode(quoted.quotedMessage);
+      if (quotedInfo) {
+        mediaInfo = quotedInfo;
+        targetMsg = quoted.quotedTargetMsg;
+      }
+    }
+  }
+
+  if (mediaInfo?.kind === "gif") {
+    await react("❌").catch(() => {});
+    await sendSafe(
+      jid,
+      { text: "Resize failed: Animated images and GIFs cannot be resized. Send a static JPG, PNG, or WebP." },
+      { quoted: msg },
+    ).catch(() => {});
+    return;
+  }
+
+  if (!targetMsg && !parsed.url) {
+    await sendSafe(jid, { text: RESIZE_USAGE }, { quoted: msg }).catch(() => {});
+    return;
+  }
+
+  if (parsed.percent !== null) {
+    const sourceSpec = targetMsg
+      ? { source: "media", targetMsg, mediaInfo }
+      : { source: "url", url: parsed.url, fileName: "" };
+    return executeResizeJob(msg, sourceSpec, parsed.percent, parsed.asImage);
+  }
+
+  try {
+    if (targetMsg) {
+      if (mediaInfo.fileLength > MAX_RESIZE_BYTES) {
+        throw userError("Image is over the 20 MB resize limit.");
+      }
+
+      const fastMime = (mediaInfo.mime || "").split(";")[0].trim().toLowerCase();
+      let meta;
+      if (
+        mediaInfo.width > 0 &&
+        mediaInfo.height > 0 &&
+        mediaInfo.fileLength > 0 &&
+        mediaInfo.width <= 8192 &&
+        mediaInfo.height <= 8192 &&
+        mediaInfo.width * mediaInfo.height <= 33_554_432 &&
+        fastMime !== "image/webp"
+      ) {
+        meta = {
+          width: mediaInfo.width,
+          height: mediaInfo.height,
+          bytes: mediaInfo.fileLength,
+          format: fastMime === "image/png" ? "png" : "jpeg",
+        };
+      } else {
+        await react("🔍").catch(() => {});
+        meta = await withJobSlot(async () => {
+          const mediaBuffer = await downloadMediaCapped(
+            targetMsg,
+            MAX_RESIZE_BYTES,
+            "Image is over the 20 MB resize limit.",
+          );
+          return probeImageForResize({
+            buffer: mediaBuffer,
+            mime: mediaInfo.mime,
+            fileName: mediaInfo.fileName,
+          });
+        });
+      }
+
+      await sendSafe(jid, { text: buildResizeMenuText(meta) }, { quoted: msg });
+      pendingResizes.set(menuKey, {
+        source: "media",
+        targetMsg,
+        mediaInfo,
+        asImage: parsed.asImage,
+        awaitingCustom: false,
+      });
+      return;
+    }
+
+    await react("🔍").catch(() => {});
+    const meta = await withJobSlot(() => probeImageForResize({ url: parsed.url }));
+    await sendSafe(jid, { text: buildResizeMenuText(meta) }, { quoted: msg });
+    pendingResizes.set(menuKey, {
+      source: "url",
+      url: meta.resolvedUrl || parsed.url,
+      fileName: meta.fileName || "",
+      asImage: parsed.asImage,
+      awaitingCustom: false,
+    });
+  } catch (err) {
+    await replyError(msg, err, {
+      logLabel: "Command .crs prompt failed",
+      prefix: "Resize failed",
+      fallback: "Resize failed. Try a different image or link.",
+    });
+  }
+}
+
+async function executeResizeJob(msg, sourceSpec, percent, asImage) {
+  const jid = msg.key.remoteJid;
+  const react = (emoji) => sendSafe(jid, { react: { text: emoji, key: msg.key } });
+
+  await react("⏳").catch(() => {});
+  let result;
+  try {
+    await withJobSlot(async () => {
+      if (sourceSpec.source === "media") {
+        if (sourceSpec.mediaInfo.fileLength > MAX_RESIZE_BYTES) {
+          throw userError("Image is over the 20 MB resize limit.");
+        }
+        const mediaBuffer = await downloadMediaCapped(
+          sourceSpec.targetMsg,
+          MAX_RESIZE_BYTES,
+          "Image is over the 20 MB resize limit.",
+        );
+        result = await resizeImage({
+          buffer: mediaBuffer,
+          mime: sourceSpec.mediaInfo.mime,
+          fileName: sourceSpec.mediaInfo.fileName,
+          percent,
+        });
+      } else {
+        result = await resizeImage({
+          url: sourceSpec.url,
+          fileName: sourceSpec.fileName,
+          percent,
+        });
+      }
+
+      const caption = buildResizeCaption(result);
+      console.log(`[.crs] Sending ${caption} (${asImage ? "image" : "document"}) to ${jid}`);
+      const payload = asImage
+        ? { image: { url: result.filePath }, caption }
+        : {
+            document: { url: result.filePath },
+            mimetype: result.mime,
+            fileName: result.fileName,
+            caption,
+          };
+      await sendSafe(jid, payload, { quoted: msg });
+    });
+
+    await react("✅").catch(() => {});
+  } catch (err) {
+    await replyError(msg, err, {
+      logLabel: "Command .crs failed",
+      prefix: "Resize failed",
+      fallback: "Resize failed. Try a different image or link.",
+    });
+  } finally {
+    if (result?.cleanup) await result.cleanup();
   }
 }
 

@@ -9,6 +9,7 @@ import {
   downloadMediaCapped,
   downloadMediaToFileCapped,
   extractClipVideoNode,
+  extractResizeImageNode,
   extractStickerMediaNode,
   getQuotedContext,
   withJobSlot,
@@ -539,6 +540,53 @@ async function runTests() {
     assert.equal(lateStreamB.destroyed, true);
     assert.equal(fs.existsSync(lateFilePath), false);
     console.log("✅ Index Test 13 passed: write-stream ENOENT safety, timeout cleanup, & late stream destroy");
+  }
+
+  // 14. extractResizeImageNode accepts static images & image docs, flags GIFs, rejects non-images
+  {
+    assert.deepEqual(
+      extractResizeImageNode({
+        imageMessage: { mimetype: "image/jpeg", fileLength: 12345, width: 1920, height: 1080 },
+      }),
+      { kind: "image", mime: "image/jpeg", fileLength: 12345, width: 1920, height: 1080, fileName: "" },
+    );
+    assert.deepEqual(
+      extractResizeImageNode({
+        documentMessage: { mimetype: "image/png", fileName: "shot.png", fileLength: "54321" },
+      }),
+      { kind: "image", mime: "image/png", fileLength: 54321, width: 0, height: 0, fileName: "shot.png" },
+    );
+    assert.deepEqual(
+      extractResizeImageNode({
+        documentMessage: { mimetype: "application/octet-stream", fileName: "pic.WEBP", fileLength: 2048 },
+      }),
+      { kind: "image", mime: "image/webp", fileLength: 2048, width: 0, height: 0, fileName: "pic.WEBP" },
+    );
+    assert.deepEqual(
+      extractResizeImageNode({
+        documentMessage: { mimetype: "image/gif", fileName: "anim.gif", fileLength: 999 },
+      }),
+      { kind: "gif", fileLength: 999 },
+    );
+    assert.deepEqual(
+      extractResizeImageNode({
+        videoMessage: { mimetype: "video/mp4", fileLength: 888, gifPlayback: true },
+      }),
+      { kind: "gif", fileLength: 888 },
+    );
+    assert.equal(
+      extractResizeImageNode({
+        documentMessage: { mimetype: "application/pdf", fileName: "doc.pdf", fileLength: 1000 },
+      }),
+      null,
+    );
+    assert.equal(
+      extractResizeImageNode({
+        stickerMessage: { mimetype: "image/webp", fileLength: 500 },
+      }),
+      null,
+    );
+    console.log("✅ Index Test 14 passed: extractResizeImageNode image/doc/GIF checks");
   }
 }
 

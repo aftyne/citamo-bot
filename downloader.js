@@ -52,3 +52,19 @@ export {
   optimizeAndSplitForStatus,
   probeMediaInfo,
 } from "./lib/media-pipeline.js";
+
+export {
+  MAX_RESIZE_BYTES,
+  MAX_RESIZE_PERCENT,
+  MIN_RESIZE_PERCENT,
+  RESIZE_PRESETS,
+  buildResizeCaption,
+  buildResizeMenuText,
+  computeResizedDimensions,
+  estimateResizedBytes,
+  formatByteSize,
+  parseResizeArgs,
+  parseResizePromptReply,
+  probeImageForResize,
+  resizeImage,
+} from "./lib/resize.js";
