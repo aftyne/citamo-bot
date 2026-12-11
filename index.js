@@ -1200,7 +1200,7 @@ async function startSock() {
         }
       }
 
-      if (choice === ".chelp" || choice === ".menu") {
+      if (choice === ".chelp") {
         const now = Date.now();
         const existingHelp = helpCooldowns.get(remoteJid);
         if (existingHelp && now - existingHelp.at < HELP_COOLDOWN_MS) continue;
