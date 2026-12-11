@@ -190,8 +190,8 @@ npm run start:prod # production entrypoint
 
 ### Tests
 
-- `npm test`: Runs the 8 offline test suites (`test-security.js`, `test-pdf.js`, `test-sound-sticker.js`, `test-index.js`, `test-sticker.js`, `test-clip.js`, `test-resize.js`, `test-compress.js`). This matches the GitHub Actions CI gate, except `test-pdf.js` skips PNG rendering if `pdftoppm` is not installed locally.
-- `npm run test:dl`: Runs the live networked media download suite (`test-downloader.js`).
+- `npm test`: Runs the 8 offline test suites (`test/test-security.js`, `test/test-pdf.js`, `test/test-sound-sticker.js`, `test/test-index.js`, `test/test-sticker.js`, `test/test-clip.js`, `test/test-resize.js`, `test/test-compress.js`). This matches the GitHub Actions CI gate, except `test-pdf.js` skips PNG rendering if `pdftoppm` is not installed locally.
+- `npm run test:dl`: Runs the live networked media download suite (`test/test-downloader.js`).
 
 ## Disclaimer
 

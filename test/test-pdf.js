@@ -7,7 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import zlib from "node:zlib";
 import { PDFDocument } from "pdf-lib";
-import { assertSafePublicUrl, run, runNodeWorker, TEMP_ROOT } from "./downloader.js";
+import { assertSafePublicUrl, run, runNodeWorker, TEMP_ROOT } from "../downloader.js";
 import {
   assertPdfMagicBytes,
   buildMergedPdf,
@@ -23,7 +23,7 @@ import {
   parsePdfSessionReply,
   resolvePageRange,
   sanitizePdfOutputName,
-} from "./pdf.js";
+} from "../pdf.js";
 
 function crc32(buf) {
   let crc = 0xffffffff;

@@ -17,7 +17,7 @@ import {
   run,
   selectCompressPresets,
   TEMP_ROOT,
-} from "./downloader.js";
+} from "../downloader.js";
 
 function hasFfmpegBinary() {
   return new Promise((resolve) => {

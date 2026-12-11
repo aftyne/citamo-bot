@@ -16,7 +16,7 @@ import {
   resizeImage,
   run,
   withJobDir,
-} from "./downloader.js";
+} from "../downloader.js";
 
 function hasFfmpegBinary() {
   return new Promise((resolve) => {

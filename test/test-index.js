@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
-import { TEMP_ROOT } from "./downloader.js";
+import { TEMP_ROOT } from "../downloader.js";
 import {
   createBoundedTtlMap,
   downloadMediaCapped,
@@ -16,7 +16,7 @@ import {
   getQuotedContext,
   withJobSlot,
   withPdfBuildSlot,
-} from "./index.js";
+} from "../index.js";
 
 function deferred() {
   let resolve;

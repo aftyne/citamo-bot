@@ -23,8 +23,8 @@ import {
   run,
   TEMP_ROOT,
   userError,
-} from './downloader.js';
-import { convertStickerToMedia, createSticker } from './sticker.js';
+} from '../downloader.js';
+import { convertStickerToMedia, createSticker } from '../sticker.js';
 
 const url = process.argv[2] || 'https://www.youtube.com/watch?v=jNQXAC9IVRw'; // "Me at the zoo", 19s
 let ok = true;

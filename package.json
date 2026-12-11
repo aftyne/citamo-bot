@@ -1,15 +1,18 @@
 {
   "name": "citamo-bot",
   "version": "1.0.0",
-  "description": "WhatsApp HD video downloader bot (.c <url>)",
+  "description": "WhatsApp bot for media downloads, stickers, sound stickers, video clipping, image resize/compression, and PDF tools",
   "type": "module",
   "main": "index.js",
   "private": true,
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "start": "node --watch-path=index.js --watch-path=downloader.js --watch-path=sticker.js --watch-path=pdf.js index.js",
     "start:prod": "node index.js",
-    "test": "node test-security.js && node test-pdf.js && node test-sound-sticker.js && node test-index.js && node test-sticker.js && node test-clip.js && node test-resize.js && node test-compress.js",
-    "test:dl": "node test-downloader.js"
+    "test": "node test/test-security.js && node test/test-pdf.js && node test/test-sound-sticker.js && node test/test-index.js && node test/test-sticker.js && node test/test-clip.js && node test/test-resize.js && node test/test-compress.js",
+    "test:dl": "node test/test-downloader.js"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^7.0.0-rc14",

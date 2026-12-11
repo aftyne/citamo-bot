@@ -5,12 +5,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import webp from "node-webpmux";
-import { TEMP_ROOT } from "./downloader.js";
+import { TEMP_ROOT } from "../downloader.js";
 import {
   createSticker,
   parseStickerArgs,
   removeSolidBackgroundRgba,
-} from "./sticker.js";
+} from "../sticker.js";
 
 function execFilePromise(cmd, args) {
   return new Promise((resolve, reject) => {

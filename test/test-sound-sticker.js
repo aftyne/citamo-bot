@@ -7,7 +7,7 @@ import path from "node:path";
 import { proto } from "@whiskeysockets/baileys";
 import webp from "node-webpmux";
 import protobuf from "protobufjs/minimal.js";
-import { TEMP_ROOT } from "./downloader.js";
+import { TEMP_ROOT } from "../downloader.js";
 import {
   createSoundSticker,
   installSoundStickerProtoPatch,
@@ -16,7 +16,7 @@ import {
   SOUND_STICKER_DEFAULT_DURATION_SEC,
   SOUND_STICKER_EMOJI,
   SOUND_STICKER_MAX_DURATION_SEC,
-} from "./sticker.js";
+} from "../sticker.js";
 
 function dumpWireFields(buf) {
   const reader = protobuf.Reader.create(buf);

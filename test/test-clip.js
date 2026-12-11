@@ -12,7 +12,7 @@ import {
   probeCodecs,
   resolveClipWindow,
   withJobDir,
-} from "./downloader.js";
+} from "../downloader.js";
 
 function execFilePromise(cmd, args) {
   return new Promise((resolve, reject) => {

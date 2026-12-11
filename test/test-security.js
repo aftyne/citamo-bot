@@ -14,9 +14,9 @@ import {
   redactUrlCredentials,
   resolveTikTokUrl,
   TEMP_ROOT,
-} from "./downloader.js";
-import { parsePdfInfo, PDF_RENDER_DPI } from "./pdf.js";
-import { assertValidWhatsAppMediaTarget, createSticker, fetchImageFromUrl } from "./sticker.js";
+} from "../downloader.js";
+import { parsePdfInfo, PDF_RENDER_DPI } from "../pdf.js";
+import { assertValidWhatsAppMediaTarget, createSticker, fetchImageFromUrl } from "../sticker.js";
 
 async function runTests() {
   // 1. F1: t.co removal + shortener redirect SSRF & loop prevention
