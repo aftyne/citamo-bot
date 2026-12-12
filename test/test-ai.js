@@ -12,7 +12,13 @@ import {
 import { buildSystemPrompt, createAiClient, redactApiKey, splitBubbles } from "../lib/ai/client.js";
 import { loadAiConfig } from "../lib/ai/config.js";
 import { createDebouncer } from "../lib/ai/debounce.js";
-import { buildContextHeader, createAiHandler, isTrivialAck } from "../lib/ai/handler.js";
+import {
+  buildContextHeader,
+  createAiHandler,
+  formatWibTime,
+  isSimpleWakeCall,
+  isTrivialAck,
+} from "../lib/ai/handler.js";
 import { createAiMemory } from "../lib/ai/memory.js";
 import { stylizeCasualIndo } from "../lib/ai/style.js";
 import { executeToolCall, validateToolCall } from "../lib/ai/tools.js";
@@ -1210,6 +1216,184 @@ async function runTests() {
     });
 
     console.log("✅ AI Test 8 passed: casual Indo stylizer unit rules & unstylized memory storage");
+  }
+
+  // 9. Simple wake-call 2-bubble cap, DM fromMe burst isolation, & WIB time context
+  {
+    assert.equal(formatWibTime(Date.UTC(2026, 11, 12, 16, 41)), "23:41 WIB (malam)");
+    assert.equal(formatWibTime(Date.UTC(2026, 11, 12, 1, 5)), "08:05 WIB (pagi)");
+    assert.equal(formatWibTime(Date.UTC(2026, 11, 12, 6, 30)), "13:30 WIB (siang)");
+    assert.equal(formatWibTime(Date.UTC(2026, 11, 12, 9, 15)), "16:15 WIB (sore)");
+
+    const headerWithTime = buildContextHeader({
+      isGroup: false,
+      senderName: "aftiyan",
+      time: "23:41 WIB (malam)",
+    });
+    assert.match(headerWithTime, /time="23:41 WIB \(malam\)"/);
+
+    for (const wake of ["Hai pian", "woi pian", "eh pian!", "pian?", "selamat pagi pian", "pian bangun"]) {
+      assert.equal(isSimpleWakeCall(wake, "pian"), true, `Expected simple wake: ${wake}`);
+    }
+    assert.equal(isSimpleWakeCall("hai pian lagi ngapain", "pian"), false);
+    assert.equal(isSimpleWakeCall("halo semua", "pian"), false);
+    assert.equal(isSimpleWakeCall("hai pian", "pian", { hasUrl: true }), false);
+    assert.equal(isSimpleWakeCall("hai pian", "pian", { attachedKind: "image" }), false);
+
+    await withTempAiDir(async (dir) => {
+      const dbPath = path.join(dir, "wake-isolation.db");
+      const prompts = [];
+      const sent = [];
+      const dm = "628111222333@s.whatsapp.net";
+      const selfDm = "628999000111@s.whatsapp.net";
+      const fixedNow = Date.UTC(2026, 11, 12, 16, 41);
+
+      const handler = createAiHandler({
+        config: loadAiConfig({
+          AI_ENABLED: "true",
+          AI_API_KEY: "k",
+          AI_DB_PATH: dbPath,
+          AI_DEBOUNCE_MS: "50",
+          AI_CHAT_COOLDOWN_MS: "0",
+          AI_DM_ACTIVE_WINDOW_MS: "60000",
+        }),
+        client: {
+          chatCompletion: async ({ messages }) => {
+            prompts.push(messages[messages.length - 1].content);
+            return {
+              content: "hai jg aftiyan || lg rebahan nih || lu lg ngapain",
+              toolCalls: [],
+            };
+          },
+        },
+        sendSafe: async (jid, payload, opts) => {
+          sent.push({ jid, text: payload.text, quotedId: opts?.quoted?.key?.id || null });
+          return { key: { id: `m_${sent.length}` } };
+        },
+        getQuotedContext,
+        extractStickerMediaNode,
+        extractResizeImageNode,
+        extractCompressMediaNode,
+        commandRunners: {},
+        delayFn: async () => {},
+        stylizeFn: (t) => t,
+        nowFn: () => fixedNow,
+      });
+
+      try {
+        // Test A: Friend wakes Pian; owner's fromMe manual reply within debounce must NOT enter friend's buffer
+        const mFriend = makeMsg({ id: "friend_1", remoteJid: dm, pushName: "aftiyan", text: "Hai pian" });
+        const mOwner = makeMsg({ id: "owner_1", remoteJid: dm, pushName: "tian", text: "Longor" });
+        mOwner.key.fromMe = true;
+
+        assert.equal(
+          handler.handleIncoming({
+            msg: mFriend,
+            content: mFriend.content,
+            remoteJid: dm,
+            senderJid: dm,
+            trimmed: "Hai pian",
+          }),
+          true,
+        );
+        assert.equal(
+          handler.tryBufferFollowup({
+            msg: mOwner,
+            content: mOwner.content,
+            remoteJid: dm,
+            senderJid: dm,
+            trimmed: "Longor",
+          }),
+          false,
+        );
+        assert.equal(
+          handler.handleIncoming({
+            msg: mOwner,
+            content: mOwner.content,
+            remoteJid: dm,
+            senderJid: dm,
+            trimmed: "Longor",
+          }),
+          false,
+        );
+
+        await new Promise((r) => setTimeout(r, 90));
+        assert.equal(prompts.length, 1);
+        assert.match(prompts[0], /time="23:41 WIB \(malam\)"/);
+        assert.match(prompts[0], /Hai pian/);
+        assert.equal(prompts[0].includes("Longor"), false);
+        assert.equal(sent.length, 2, "Simple wake call must be capped at 2 bubbles");
+        assert.equal(sent[0].quotedId, "friend_1");
+
+        // Owner still must NOT inherit friend's active DM window
+        const mOwnerLater = makeMsg({ id: "owner_2", remoteJid: dm, pushName: "tian", text: "iya bentar" });
+        mOwnerLater.key.fromMe = true;
+        assert.equal(
+          handler.handleIncoming({
+            msg: mOwnerLater,
+            content: mOwnerLater.content,
+            remoteJid: dm,
+            senderJid: dm,
+            trimmed: "iya bentar",
+          }),
+          false,
+        );
+
+        // Test B: Non-greeting question keeps max 3 bubbles
+        sent.length = 0;
+        const mQuestion = makeMsg({
+          id: "friend_2",
+          remoteJid: dm,
+          pushName: "aftiyan",
+          text: "hai pian tolong jelasin docker",
+        });
+        assert.equal(
+          handler.handleIncoming({
+            msg: mQuestion,
+            content: mQuestion.content,
+            remoteJid: dm,
+            senderJid: dm,
+            trimmed: "hai pian tolong jelasin docker",
+          }),
+          true,
+        );
+        await handler.flushKey(dm, dm);
+        assert.equal(sent.length, 3, "Regular question should allow up to 3 bubbles");
+
+        // Test C: Owner self-chat (both fromMe: true) still batches follow-ups cleanly
+        const mSelf1 = makeMsg({ id: "self_1", remoteJid: selfDm, text: "eh pian" });
+        mSelf1.key.fromMe = true;
+        const mSelf2 = makeMsg({ id: "self_2", remoteJid: selfDm, text: "apa kabar" });
+        mSelf2.key.fromMe = true;
+
+        assert.equal(
+          handler.handleIncoming({
+            msg: mSelf1,
+            content: mSelf1.content,
+            remoteJid: selfDm,
+            senderJid: selfDm,
+            trimmed: "eh pian",
+          }),
+          true,
+        );
+        assert.equal(
+          handler.tryBufferFollowup({
+            msg: mSelf2,
+            content: mSelf2.content,
+            remoteJid: selfDm,
+            senderJid: selfDm,
+            trimmed: "apa kabar",
+          }),
+          true,
+        );
+        await handler.flushKey(selfDm, selfDm, true);
+        assert.match(prompts.at(-1), /eh pian\napa kabar/);
+      } finally {
+        handler.shutdown();
+      }
+    });
+
+    console.log("✅ AI Test 9 passed: simple wake 2-bubble cap, DM fromMe isolation, & WIB time context");
   }
 }
 
