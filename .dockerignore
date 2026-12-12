@@ -9,6 +9,9 @@ temp
 .env.*
 cookies.txt
 *.cookies
+*.db
+*.db-wal
+*.db-shm
 *.mp4
 *.part
 *.ytdl

@@ -8,6 +8,9 @@ temp/
 .env
 cookies.txt
 *.cookies
+*.db
+*.db-wal
+*.db-shm
 .agents/
 anti-slop/
 AGENTS.md

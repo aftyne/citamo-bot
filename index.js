@@ -35,6 +35,9 @@ import { createDownloadHandlers } from "./lib/commands/download.js";
 import { createPdfHandlers } from "./lib/commands/pdf.js";
 import { createResizeHandlers } from "./lib/commands/resize.js";
 import { createStickerHandlers } from "./lib/commands/sticker.js";
+import { createAiClient } from "./lib/ai/client.js";
+import { loadAiConfig, normalizeJidId } from "./lib/ai/config.js";
+import { createAiHandler } from "./lib/ai/handler.js";
 
 installSoundStickerProtoPatch(proto);
 
@@ -756,6 +759,75 @@ const clipCmd = createClipHandlers(commandCtx);
 const resizeCmd = createResizeHandlers(commandCtx);
 const compressCmd = createCompressHandlers(commandCtx);
 
+const groupAdminCache = createBoundedTtlMap({
+  maxSize: 100,
+  ttlMs: 60_000,
+});
+
+async function readMessageSafe(key) {
+  if (!key) return;
+  const sock = await getReadySock();
+  await sock.readMessages([key]);
+}
+
+async function sendPresenceSafe(jid, state) {
+  const sock = await getReadySock();
+  await sock.sendPresenceUpdate(state, jid);
+}
+
+function getBotIdentity() {
+  return {
+    id: activeSock?.user?.id || "",
+    lid: activeSock?.user?.lid || "",
+  };
+}
+
+async function isGroupAdmin(chatId, senderJid, participantAlt = "") {
+  const senderNorm = normalizeJidId(senderJid);
+  const altNorm = normalizeJidId(participantAlt);
+  if (!chatId || !senderNorm) return false;
+
+  let admins = groupAdminCache.get(chatId);
+  if (!admins) {
+    const sock = await getReadySock();
+    const meta = await sock.groupMetadata(chatId);
+    admins = new Set();
+    for (const p of meta?.participants || []) {
+      if (p?.admin === "admin" || p?.admin === "superadmin") {
+        for (const candidate of [p.id, p.lid, p.phoneNumber]) {
+          const norm = normalizeJidId(candidate);
+          if (norm) admins.add(norm);
+        }
+      }
+    }
+    groupAdminCache.set(chatId, admins);
+  }
+  return admins.has(senderNorm) || Boolean(altNorm && admins.has(altNorm));
+}
+
+const aiConfig = loadAiConfig();
+const aiHandler = createAiHandler({
+  config: aiConfig,
+  client: aiConfig.isActive ? createAiClient({ config: aiConfig }) : null,
+  sendSafe,
+  readMessageSafe,
+  sendPresenceSafe,
+  getBotIdentity,
+  isGroupAdmin,
+  checkJobRateLimit,
+  getQuotedContext,
+  extractStickerMediaNode,
+  extractResizeImageNode,
+  extractCompressMediaNode,
+  commandRunners: {
+    download: downloadCmd.runToolDownload,
+    clip: clipCmd.runToolClip,
+    sticker: stickerCmd.runToolSticker,
+    resize: resizeCmd.runToolResize,
+    compress: compressCmd.runToolCompress,
+  },
+});
+
 let reconnectAttempt = 0;
 let cachedWaVersion = null;
 let reconnectTimer = null;
@@ -913,6 +985,9 @@ async function startSock() {
       // Handle 2-step .cscs replies and .cpdf batch sessions before dropping uncaptioned media messages.
       if (stickerCmd.handlePending({ msg, content, remoteJid, menuKey, trimmed, choice })) continue;
       if (pdfCmd.handlePending({ msg, content, remoteJid, senderJid, menuKey, trimmed, choice })) continue;
+      if (aiHandler.enabled && aiHandler.tryBufferFollowup({ msg, content, remoteJid, senderJid, trimmed })) {
+        continue;
+      }
 
       if (!trimmed) continue;
 
@@ -973,6 +1048,12 @@ async function startSock() {
         compressCmd.handleCompress(msg, content, menuKey, tokens.slice(1));
       } else if (cmd === ".cdl") {
         downloadCmd.handleCdl(msg, menuKey, tokens);
+      } else if (cmd === aiConfig.commandPrefix && aiHandler.enabled) {
+        aiHandler.handleControlCommand({ msg, remoteJid, senderJid, args: tokens.slice(1) }).catch((e) =>
+          console.error(`${cmd} handler error:`, e),
+        );
+      } else if (!trimmed.startsWith(".") && aiHandler.enabled) {
+        aiHandler.handleIncoming({ msg, content, remoteJid, senderJid, trimmed });
       }
     }
   });
@@ -987,6 +1068,7 @@ function shutdown(signal) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  aiHandler.shutdown();
   killActiveChildren();
   console.log(`Received ${signal}. Closing WhatsApp socket cleanly...`);
   try {

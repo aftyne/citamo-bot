@@ -31,7 +31,7 @@ COPY --chown=node:node index.js downloader.js sticker.js pdf.js ./
 COPY --chown=node:node lib ./lib
 
 # Pre-create mount points owned by non-root `node` (UID/GID 1000)
-RUN mkdir -p /app/auth_info_baileys /app/temp && \
+RUN mkdir -p /app/auth_info_baileys /app/temp /app/data && \
     chown -R node:node /app
 
 USER node

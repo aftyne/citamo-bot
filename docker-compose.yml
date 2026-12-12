@@ -42,6 +42,8 @@ services:
       - ./data/auth_info_baileys:/app/auth_info_baileys
       # Optional secrets directory (drop cookies.txt here; read-only, copied per job into /app/temp)
       - ./data/secrets:/run/secrets:ro
+      # Persistent writable directory for Pian SQLite WAL database
+      - ./data/ai:/app/data
 
     # RAM-backed ephemeral scratch (zero VPS SSD wear; auto-wiped on restart/crash)
     tmpfs:
