@@ -18,6 +18,7 @@ import {
   formatWibTime,
   isSimpleWakeCall,
   isTrivialAck,
+  sanitizePushName,
 } from "../lib/ai/handler.js";
 import { createAiMemory } from "../lib/ai/memory.js";
 import { stylizeCasualIndo } from "../lib/ai/style.js";
@@ -499,6 +500,7 @@ async function runTests() {
         },
         isGroupAdmin: async (_chatId, sender) => sender === "628888@s.whatsapp.net",
         getQuotedContext,
+        getBotIdentity: () => ({ id: "628999000111@s.whatsapp.net", lid: "", name: "aftiyan" }),
         extractStickerMediaNode,
         extractResizeImageNode,
         extractCompressMediaNode,
@@ -691,6 +693,7 @@ async function runTests() {
     });
     await clientWithEffort.chatCompletion({ messages: [{ role: "user", content: "hi" }] });
     assert.equal(payloads[0].reasoning_effort, "minimal");
+    assert.equal(payloads[0].temperature, 0.6);
 
     const clientWithoutEffort = createAiClient({
       config: loadAiConfig({
@@ -753,6 +756,7 @@ async function runTests() {
           return { key: { id: `a_${replies.length}` } };
         },
         getQuotedContext,
+        getBotIdentity: () => ({ id: "628999000111@s.whatsapp.net", lid: "", name: "aftiyan" }),
         extractStickerMediaNode,
         extractResizeImageNode,
         extractCompressMediaNode,
@@ -1143,6 +1147,14 @@ async function runTests() {
     const sysPrompt = buildSystemPrompt("Pian");
     assert.match(sysPrompt, /exclamation marks/i);
     assert.match(sysPrompt, /irritated|fed up/i);
+    assert.doesNotMatch(sysPrompt, /deadpan humor/i);
+    assert.match(sysPrompt, /Do not call or mention the user's name/i);
+    assert.match(sysPrompt, /exact sender name/i);
+
+    assert.equal(sanitizePushName("."), "friend");
+    assert.equal(sanitizePushName("..."), "friend");
+    assert.equal(sanitizePushName("🔥"), "friend");
+    assert.equal(sanitizePushName("aftiyan"), "aftiyan");
 
     assert.equal(stylizeCasualIndo("halo juga nizam!", { rng: () => 0.9 }), "halo juga nizam");
     assert.equal(stylizeCasualIndo("sama-sama!", { rng: () => 0.9 }), "sama2");
@@ -1183,6 +1195,7 @@ async function runTests() {
           return { key: { id: `s_${sentTexts.length}` } };
         },
         getQuotedContext,
+        getBotIdentity: () => ({ id: "628999000111@s.whatsapp.net", lid: "", name: "aftiyan" }),
         extractStickerMediaNode,
         extractResizeImageNode,
         extractCompressMediaNode,
@@ -1271,6 +1284,7 @@ async function runTests() {
           return { key: { id: `m_${sent.length}` } };
         },
         getQuotedContext,
+        getBotIdentity: () => ({ id: "628999000111@s.whatsapp.net", lid: "", name: "aftiyan" }),
         extractStickerMediaNode,
         extractResizeImageNode,
         extractCompressMediaNode,
@@ -1360,10 +1374,10 @@ async function runTests() {
         await handler.flushKey(dm, dm);
         assert.equal(sent.length, 3, "Regular question should allow up to 3 bubbles");
 
-        // Test C: Owner self-chat (both fromMe: true) still batches follow-ups cleanly
-        const mSelf1 = makeMsg({ id: "self_1", remoteJid: selfDm, text: "eh pian" });
+        // Test C: Owner self-chat (both fromMe: true) still batches follow-ups cleanly & falls back to bot identity name
+        const mSelf1 = makeMsg({ id: "self_1", remoteJid: selfDm, pushName: "", text: "eh pian" });
         mSelf1.key.fromMe = true;
-        const mSelf2 = makeMsg({ id: "self_2", remoteJid: selfDm, text: "apa kabar" });
+        const mSelf2 = makeMsg({ id: "self_2", remoteJid: selfDm, pushName: "", text: "apa kabar" });
         mSelf2.key.fromMe = true;
 
         assert.equal(
@@ -1387,6 +1401,7 @@ async function runTests() {
           true,
         );
         await handler.flushKey(selfDm, selfDm, true);
+        assert.match(prompts.at(-1), /sender="aftiyan"/);
         assert.match(prompts.at(-1), /eh pian\napa kabar/);
       } finally {
         handler.shutdown();

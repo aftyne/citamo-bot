@@ -779,6 +779,7 @@ function getBotIdentity() {
   return {
     id: activeSock?.user?.id || "",
     lid: activeSock?.user?.lid || "",
+    name: activeSock?.user?.name || "",
   };
 }
 
