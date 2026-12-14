@@ -449,7 +449,7 @@ async function sendSoundStickerSafe(
   return fullMsg;
 }
 
-function extractAudioMediaNode(unwrapped) {
+export function extractAudioMediaNode(unwrapped) {
   if (!unwrapped) return null;
   if (unwrapped.audioMessage) {
     return {
@@ -818,12 +818,14 @@ const aiHandler = createAiHandler({
   checkJobRateLimit,
   getQuotedContext,
   extractStickerMediaNode,
+  extractAudioMediaNode,
   extractResizeImageNode,
   extractCompressMediaNode,
   commandRunners: {
     download: downloadCmd.runToolDownload,
     clip: clipCmd.runToolClip,
     sticker: stickerCmd.runToolSticker,
+    soundSticker: stickerCmd.runToolSoundSticker,
     resize: resizeCmd.runToolResize,
     compress: compressCmd.runToolCompress,
   },

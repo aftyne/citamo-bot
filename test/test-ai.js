@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { TEMP_ROOT } from "../downloader.js";
 import {
+  extractAudioMediaNode,
   extractCompressMediaNode,
   extractResizeImageNode,
   extractStickerMediaNode,
@@ -15,6 +16,7 @@ import { createDebouncer } from "../lib/ai/debounce.js";
 import {
   buildContextHeader,
   createAiHandler,
+  detectMediaKind,
   formatWibTime,
   isSimpleWakeCall,
   isTrivialAck,
@@ -1859,6 +1861,273 @@ async function runTests() {
       handler.shutdown();
     }
     console.log("✅ AI Test 11 passed: prompt cap, per-chat cooldown/finally lock, cross-chat guard, zero-DB replies, & error masking");
+  });
+
+  // 12. Link stickers (make_sticker with url), sound stickers (make_sound_sticker), SSRF guard, & audio extraction
+  await withTempAiDir(async (dir) => {
+    const imgTarget = { key: { id: "img1" }, message: { imageMessage: { mimetype: "image/jpeg", fileLength: 1024 } } };
+    const vidTarget = {
+      key: { id: "vid1" },
+      message: { videoMessage: { mimetype: "video/mp4", fileLength: 2048, gifPlayback: false } },
+    };
+    const audTarget = {
+      key: { id: "aud1" },
+      message: { audioMessage: { mimetype: "audio/ogg; codecs=opus", fileLength: 1024 } },
+    };
+
+    const mediaPairCtx = {
+      attached: {
+        targetMsg: audTarget,
+        sticker: null,
+        audio: extractAudioMediaNode(audTarget.message),
+      },
+      quoted: {
+        targetMsg: imgTarget,
+        sticker: extractStickerMediaNode(imgTarget.message),
+        audio: null,
+      },
+    };
+    const mediaVideoCtx = {
+      attached: {
+        targetMsg: vidTarget,
+        sticker: extractStickerMediaNode(vidTarget.message),
+        audio: extractAudioMediaNode(vidTarget.message),
+      },
+      quoted: null,
+    };
+
+    // make_sticker validation
+    assert.equal(validateToolCall("make_sticker", {}, mediaPairCtx).ok, false);
+    assert.equal(
+      validateToolCall("make_sticker", { source: "quoted", url: "https://vt.tiktok.com/abc" }, mediaPairCtx).ok,
+      false,
+    );
+    assert.equal(validateToolCall("make_sticker", { url: "javascript:alert(1)" }, mediaPairCtx).ok, false);
+    const linkStickerVal = validateToolCall(
+      "make_sticker",
+      { url: "https://vt.tiktok.com/ZSYabc/", crop: true, nobg: true },
+      {},
+    );
+    assert.equal(linkStickerVal.ok, true);
+    assert.equal(linkStickerVal.args.url, "https://vt.tiktok.com/ZSYabc/");
+    assert.equal(linkStickerVal.args.crop, true);
+    assert.equal(linkStickerVal.args.removeBg, true);
+
+    // make_sound_sticker validation
+    assert.equal(validateToolCall("make_sound_sticker", {}, mediaPairCtx).ok, false);
+    assert.equal(validateToolCall("make_sound_sticker", { audio_source: "attached" }, mediaPairCtx).ok, false);
+    assert.equal(validateToolCall("make_sound_sticker", { source: "quoted" }, mediaPairCtx).ok, false);
+    assert.equal(
+      validateToolCall("make_sound_sticker", { url: "https://vt.tiktok.com/ZSYabc/", duration_sec: 0 }, {}).ok,
+      false,
+    );
+    assert.equal(
+      validateToolCall("make_sound_sticker", { url: "https://vt.tiktok.com/ZSYabc/", duration_sec: 11 }, {}).ok,
+      false,
+    );
+    assert.equal(
+      validateToolCall("make_sound_sticker", { url: "https://vt.tiktok.com/ZSYabc/", duration_sec: 3.5 }, {}).ok,
+      false,
+    );
+
+    const ssUrlVal = validateToolCall(
+      "make_sound_sticker",
+      { url: "https://vt.tiktok.com/ZSYabc/", duration_sec: 8, crop: true },
+      {},
+    );
+    assert.equal(ssUrlVal.ok, true);
+    assert.equal(ssUrlVal.args.durationSec, 8);
+    assert.equal(ssUrlVal.args.crop, true);
+
+    const ssVidVal = validateToolCall("make_sound_sticker", { source: "attached" }, mediaVideoCtx);
+    assert.equal(ssVidVal.ok, true);
+    assert.equal(ssVidVal.args.sameVideoSource, true);
+
+    const ssPairVal = validateToolCall(
+      "make_sound_sticker",
+      { source: "quoted", audio_source: "attached" },
+      mediaPairCtx,
+    );
+    assert.equal(ssPairVal.ok, true);
+    assert.equal(ssPairVal.args.sameVideoSource, false);
+    assert.equal(ssPairVal.args.visualTargetMsg, imgTarget);
+    assert.equal(ssPairVal.args.audioTargetMsg, audTarget);
+
+    assert.equal(
+      validateToolCall("make_sound_sticker", { source: "quoted", url: "https://vt.tiktok.com/abc" }, mediaPairCtx).ok,
+      true,
+    );
+    assert.equal(
+      validateToolCall("make_sound_sticker", { audio_source: "attached", url: "https://vt.tiktok.com/abc" }, mediaPairCtx).ok,
+      true,
+    );
+
+    // SSRF guard must block private IP URLs on both make_sticker and make_sound_sticker
+    let stickerRunnerCalled = false;
+    let soundRunnerCalled = false;
+    const ssrfSticker = await executeToolCall(
+      { function: { name: "make_sticker", arguments: JSON.stringify({ url: "http://127.0.0.1/a.png" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: { sticker: async () => { stickerRunnerCalled = true; return { ok: true }; } },
+        checkJobRateLimit: () => ({ limited: false }),
+      },
+    );
+    assert.equal(ssrfSticker.ok, false);
+    assert.equal(stickerRunnerCalled, false);
+
+    const ssrfSound = await executeToolCall(
+      { function: { name: "make_sound_sticker", arguments: JSON.stringify({ url: "http://127.0.0.1/v.mp4" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: { soundSticker: async () => { soundRunnerCalled = true; return { ok: true }; } },
+        checkJobRateLimit: () => ({ limited: false }),
+      },
+    );
+    assert.equal(ssrfSound.ok, false);
+    assert.equal(soundRunnerCalled, false);
+
+    // Routing valid TikTok URL calls to sticker and soundSticker runners
+    let routedStickerArgs = null;
+    const routedSticker = await executeToolCall(
+      { function: { name: "make_sticker", arguments: JSON.stringify({ url: "https://vt.tiktok.com/ZSYabc/" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: {
+          sticker: async (_m, args) => {
+            routedStickerArgs = args;
+            return { ok: true, summary: "ok" };
+          },
+        },
+        checkJobRateLimit: () => ({ limited: false }),
+        assertSafeUrl: async () => new URL("https://vt.tiktok.com/ZSYabc/"),
+      },
+    );
+    assert.equal(routedSticker.ok, true);
+    assert.equal(routedStickerArgs.url, "https://vt.tiktok.com/ZSYabc/");
+
+    let routedSoundArgs = null;
+    const routedSound = await executeToolCall(
+      {
+        function: {
+          name: "make_sound_sticker",
+          arguments: JSON.stringify({ url: "https://vt.tiktok.com/ZSYabc/", duration_sec: 8 }),
+        },
+      },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: {
+          soundSticker: async (_m, args) => {
+            routedSoundArgs = args;
+            return { ok: true, summary: "ok" };
+          },
+        },
+        checkJobRateLimit: () => ({ limited: false }),
+        assertSafeUrl: async () => new URL("https://vt.tiktok.com/ZSYabc/"),
+      },
+    );
+    assert.equal(routedSound.ok, true);
+    assert.equal(routedSoundArgs.durationSec, 8);
+
+    // detectMediaKind(stickerMessage), buildSystemPrompt, & handler extractAudioMediaNode wiring
+    assert.equal(detectMediaKind({ stickerMessage: { mimetype: "image/webp" } }), "sticker");
+    assert.match(buildSystemPrompt("Pian"), /make_sound_sticker/);
+
+    let capturedHandlerSoundArgs = null;
+    const handler = createAiHandler({
+      config: loadAiConfig({
+        AI_ENABLED: "true",
+        AI_API_KEY: "k",
+        AI_DB_PATH: path.join(dir, "sound-wire.db"),
+        AI_DEBOUNCE_MS: "0",
+        AI_CHAT_COOLDOWN_MS: "0",
+      }),
+      client: {
+        chatCompletion: async ({ messages }) => {
+          const isTurn2 = messages.some((m) => m.role === "tool");
+          if (!isTurn2) {
+            return {
+              content: "",
+              toolCalls: [
+                {
+                  id: "tc_ss",
+                  function: {
+                    name: "make_sound_sticker",
+                    arguments: JSON.stringify({ source: "quoted", audio_source: "attached" }),
+                  },
+                },
+              ],
+            };
+          }
+          return { content: "udah jadi nih", toolCalls: [] };
+        },
+      },
+      sendSafe: async () => ({ key: { id: "ss_reply" } }),
+      getQuotedContext,
+      extractStickerMediaNode,
+      extractAudioMediaNode,
+      extractResizeImageNode,
+      extractCompressMediaNode,
+      commandRunners: {
+        soundSticker: async (_m, args) => {
+          capturedHandlerSoundArgs = args;
+          return { ok: true, summary: "Created and sent sound sticker." };
+        },
+      },
+      delayFn: async () => {},
+    });
+
+    try {
+      const dm = "628111111111@s.whatsapp.net";
+      const textMsg = makeMsg({
+        remoteJid: dm,
+        text: "pian bikin stiker suara",
+        quotedMessage: { imageMessage: { mimetype: "image/jpeg", fileLength: 2048 } },
+        quotedId: "q_img_1",
+      });
+      const audioContent = {
+        audioMessage: { mimetype: "audio/ogg; codecs=opus", fileLength: 1024 },
+      };
+      const audioMsg = {
+        key: { id: "aud_followup_1", remoteJid: dm },
+        message: audioContent,
+        content: audioContent,
+        pushName: "Budi",
+      };
+      handler.handleIncoming({
+        msg: textMsg,
+        content: textMsg.content,
+        remoteJid: dm,
+        senderJid: dm,
+        trimmed: "pian bikin stiker suara",
+      });
+      assert.equal(
+        handler.tryBufferFollowup({
+          msg: audioMsg,
+          content: audioMsg.content,
+          remoteJid: dm,
+          senderJid: dm,
+          trimmed: "",
+        }),
+        true,
+      );
+      await handler.flushKey(dm, dm);
+      assert.ok(capturedHandlerSoundArgs, "handler must extract quoted image + attached audio for make_sound_sticker");
+      assert.equal(capturedHandlerSoundArgs.visualInfo.mime, "image/jpeg");
+      assert.equal(capturedHandlerSoundArgs.audioInfo.kind, "audio");
+    } finally {
+      handler.shutdown();
+    }
+
+    console.log("✅ AI Test 12 passed: link stickers, sound stickers, SSRF guard, & audio wiring");
   });
 }
 

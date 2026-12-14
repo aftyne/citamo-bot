@@ -3,6 +3,7 @@ import path from 'node:path';
 import webp from 'node-webpmux';
 import {
   assertSafeLocalMediaHeader,
+  downloadClipForSoundSticker,
   downloadSafeToFile,
   downloadVideo,
   FFMPEG_SAFE_INPUT_PROTOCOLS,
@@ -184,6 +185,56 @@ const VIDEO_PLATFORM_HOSTS = [
   'streamable.com',
 ];
 
+const SAFE_CLIP_EXTS = new Set(['.mp4', '.webm', '.mov', '.mkv', '.jpg', '.jpeg', '.png', '.webp', '.gif']);
+
+export function isVideoPlatformUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (/\.(jpe?g|png|webp|gif)$/i.test(parsed.pathname)) {
+    return false;
+  }
+  const bareHost = parsed.hostname.replace(/^www\./i, '').replace(/\.+$/, '').toLowerCase();
+  return VIDEO_PLATFORM_HOSTS.some((h) => bareHost === h || bareHost.endsWith(`.${h}`));
+}
+
+async function moveOrCopyFile(srcPath, destPath) {
+  try {
+    await fs.promises.rename(srcPath, destPath);
+  } catch (err) {
+    if (err?.code !== 'EXDEV') throw err;
+    await fs.promises.copyFile(srcPath, destPath);
+  }
+}
+
+async function downloadVideoClipToJobDir(
+  url,
+  jobDir,
+  maxDurationSec = 8,
+  downloadClipFn = downloadClipForSoundSticker,
+) {
+  const vidMedia = await downloadClipFn(url, { maxDurationSec, audioOnly: false });
+  try {
+    const srcPath = vidMedia?.filePath || vidMedia?.slides?.[0];
+    if (!srcPath) {
+      throw userError('Could not extract media from that link.');
+    }
+    const rawExt = path.extname(srcPath).toLowerCase();
+    const safeExt = SAFE_CLIP_EXTS.has(rawExt) ? rawExt : (vidMedia.filePath ? '.mp4' : '.jpg');
+    const inputPath = path.join(jobDir, `source${safeExt}`);
+    await moveOrCopyFile(srcPath, inputPath);
+    return { inputPath, contentType: vidMedia.filePath ? 'video/mp4' : '' };
+  } finally {
+    await vidMedia?.cleanup?.();
+  }
+}
+
 const FIT_FILTER =
   'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
 const CROP_FILTER =
@@ -301,7 +352,7 @@ export async function fetchImageFromUrl(
   url,
   jobDir,
   depth = 0,
-  { allowLoopbackForTests = false } = {},
+  { allowLoopbackForTests = false, allowVideoClip = false, downloadClipFn = downloadClipForSoundSticker } = {},
 ) {
   let currentUrl = url;
 
@@ -324,6 +375,10 @@ export async function fetchImageFromUrl(
     if (pinMeta?.images?.length > 0) {
       currentUrl = pinMeta.images[0];
     }
+  }
+
+  if (allowVideoClip && !allowLoopbackForTests && !isPinterestUrl(currentUrl) && isVideoPlatformUrl(currentUrl)) {
+    return downloadVideoClipToJobDir(currentUrl, jobDir, 8, downloadClipFn);
   }
 
   let contentType = '';
@@ -356,6 +411,11 @@ export async function fetchImageFromUrl(
         if (contentType === 'text/html') {
           const bareHost = parsed.hostname.replace(/^www\./i, '').replace(/\.+$/, '').toLowerCase();
           if (VIDEO_PLATFORM_HOSTS.some((h) => bareHost === h || bareHost.endsWith(`.${h}`))) {
+            if (allowVideoClip) {
+              return {
+                earlyReturn: await downloadVideoClipToJobDir(finalUrl, jobDir, 8, downloadClipFn),
+              };
+            }
             throw userError(
               'That link is a video page, not an image. Use `.cscs <url>` for a sound sticker, or send the media directly.',
             );
@@ -838,7 +898,7 @@ export async function createSticker({
         probe = await probeStickerMedia(inputPath, normMime);
         if (!animated) animated = probe.isAnimated;
       } else if (url) {
-        const fetched = await fetchImageFromUrl(url, jobDir, 0);
+        const fetched = await fetchImageFromUrl(url, jobDir, 0, { allowVideoClip: true });
         inputPath = fetched.inputPath;
         probe = await probeStickerMedia(inputPath, fetched.contentType);
         animated = probe.isAnimated;

@@ -8,6 +8,8 @@ import webp from "node-webpmux";
 import { TEMP_ROOT } from "../downloader.js";
 import {
   createSticker,
+  fetchImageFromUrl,
+  isVideoPlatformUrl,
   parseStickerArgs,
   removeSolidBackgroundRgba,
 } from "../sticker.js";
@@ -135,6 +137,73 @@ async function runTests() {
     );
 
     console.log("✅ Sticker Test 2 passed: removeSolidBackgroundRgba white/black/transparent/noisy/solid guards");
+  }
+
+  // 4. isVideoPlatformUrl & fetchImageFromUrl(allowVideoClip: true) routing
+  {
+    assert.equal(isVideoPlatformUrl("https://vt.tiktok.com/ZSYabc123/"), true);
+    assert.equal(isVideoPlatformUrl("https://www.tiktok.com/@user/video/123456"), true);
+    assert.equal(isVideoPlatformUrl("https://instagram.com/reel/abc123"), true);
+    assert.equal(isVideoPlatformUrl("https://youtu.be/dQw4w9WgXcQ"), true);
+    assert.equal(isVideoPlatformUrl("https://i.redd.it/photo.png"), false);
+    assert.equal(isVideoPlatformUrl("https://www.tiktok.com/thumb.jpg"), false);
+    assert.equal(isVideoPlatformUrl("https://example.com/page"), false);
+    assert.equal(isVideoPlatformUrl("http://127.0.0.1/video"), false);
+    assert.equal(isVideoPlatformUrl("not-a-url"), false);
+
+    const beforeDirs = new Set(fs.existsSync(TEMP_ROOT) ? fs.readdirSync(TEMP_ROOT) : []);
+    const testDir = path.join(TEMP_ROOT, `test_vid_url_${crypto.randomUUID()}`);
+    const jobDir = path.join(testDir, "job");
+    const srcDir = path.join(testDir, "src");
+    fs.mkdirSync(jobDir, { recursive: true });
+    fs.mkdirSync(srcDir, { recursive: true });
+
+    try {
+      const clipSrc = path.join(srcDir, "clip.mp4");
+      await fs.promises.writeFile(clipSrc, Buffer.from("fake-mp4-bytes"));
+      let clipCleaned = false;
+      const vidRes = await fetchImageFromUrl("https://vt.tiktok.com/ZSYabc123/", jobDir, 0, {
+        allowVideoClip: true,
+        downloadClipFn: async (u, opts) => {
+          assert.equal(u, "https://vt.tiktok.com/ZSYabc123/");
+          assert.equal(opts.audioOnly, false);
+          return {
+            filePath: clipSrc,
+            cleanup: async () => {
+              clipCleaned = true;
+            },
+          };
+        },
+      });
+      assert.equal(clipCleaned, true);
+      assert.equal(vidRes.contentType, "video/mp4");
+      assert.ok(vidRes.inputPath.startsWith(jobDir));
+      assert.equal(fs.existsSync(vidRes.inputPath), true);
+
+      const slideSrc = path.join(srcDir, "slide0.jpg");
+      await fs.promises.writeFile(slideSrc, Buffer.from("fake-jpg-bytes"));
+      let carouselCleaned = false;
+      const carouselRes = await fetchImageFromUrl("https://www.tiktok.com/@u/photo/999", jobDir, 0, {
+        allowVideoClip: true,
+        downloadClipFn: async () => ({
+          kind: "carousel",
+          slides: [slideSrc],
+          cleanup: async () => {
+            carouselCleaned = true;
+          },
+        }),
+      });
+      assert.equal(carouselCleaned, true);
+      assert.equal(carouselRes.contentType, "");
+      assert.ok(carouselRes.inputPath.endsWith(".jpg"));
+      assert.equal(fs.existsSync(carouselRes.inputPath), true);
+
+      console.log("✅ Sticker Test 4 passed: isVideoPlatformUrl & fetchImageFromUrl(allowVideoClip) routing");
+    } finally {
+      await fs.promises.rm(testDir, { recursive: true, force: true });
+      const afterDirs = new Set(fs.existsSync(TEMP_ROOT) ? fs.readdirSync(TEMP_ROOT) : []);
+      assert.deepEqual([...afterDirs].filter((d) => !beforeDirs.has(d)), []);
+    }
   }
 
   // 3. Live FFmpeg createSticker transparency & nobg integration
