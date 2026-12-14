@@ -1148,6 +1148,7 @@ async function runTests() {
     assert.match(sysPrompt, /exclamation marks/i);
     assert.match(sysPrompt, /irritated|fed up/i);
     assert.doesNotMatch(sysPrompt, /deadpan humor/i);
+    assert.match(sysPrompt, /always use "aku" and "kamu" only/i);
     assert.match(sysPrompt, /Do not call or mention the user's name/i);
     assert.match(sysPrompt, /exact sender name/i);
 
