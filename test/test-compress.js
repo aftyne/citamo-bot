@@ -14,6 +14,7 @@ import {
   parseCompressArgs,
   parseCompressPromptReply,
   probeCodecs,
+  probeVideoForCompress,
   run,
   selectCompressPresets,
   TEMP_ROOT,
@@ -357,7 +358,32 @@ async function runTests() {
       } finally {
         await vidRes.cleanup();
       }
-      console.log("✅ Compress Test 4 passed: FFmpeg JPEG, opaque/alpha PNG, WebP, & 2-pass MP4");
+
+      // F. Dual-stream decompression bomb (>8192px on second stream) rejected by probeVideoForCompress
+      const dualPath = path.join(tmpDir, "dual_bomb.mkv");
+      await run("ffmpeg", [
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=64x64:d=0.1",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=9000x16:d=0.1",
+        "-map",
+        "0:v",
+        "-map",
+        "1:v",
+        "-c:v",
+        "png",
+        dualPath,
+      ]);
+      await assert.rejects(
+        () => probeVideoForCompress(dualPath),
+        (err) => err?.isUserSafe === true && /too large/i.test(err.message),
+      );
+      console.log("✅ Compress Test 4 passed: FFmpeg JPEG, opaque/alpha PNG, WebP, 2-pass MP4, & 8192px guard");
     } finally {
       await fs.promises.rm(tmpDir, { recursive: true, force: true });
     }

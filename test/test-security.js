@@ -16,6 +16,7 @@ import {
   TEMP_ROOT,
 } from "../downloader.js";
 import { parsePdfInfo, PDF_RENDER_DPI } from "../pdf.js";
+import { fetchWithSafeRedirects } from "../lib/net-safety.js";
 import { assertValidWhatsAppMediaTarget, createSticker, fetchImageFromUrl } from "../sticker.js";
 
 async function runTests() {
@@ -393,6 +394,38 @@ async function runTests() {
       }
     }
     console.log("✅ Security Test 11 passed: multi-media target, percent-encoded NSFW, & dual-stream cap");
+  }
+
+  // 12. fetchWithSafeRedirects enforces one shared total timeout across slow redirect hops
+  {
+    const server = http.createServer((req, res) => {
+      const hop = Number(req.url?.replace("/hop/", "") || "0");
+      setTimeout(() => {
+        if (hop < 4) {
+          res.writeHead(302, { Location: `/hop/${hop + 1}` });
+          res.end();
+        } else {
+          res.writeHead(200);
+          res.end("ok");
+        }
+      }, 80);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    try {
+      await assert.rejects(
+        () =>
+          fetchWithSafeRedirects(`http://127.0.0.1:${port}/hop/0`, {
+            timeoutMs: 140,
+            allowLoopbackForTests: true,
+            allowAnyPublicDomain: true,
+          }),
+        (err) => err?.name === "TimeoutError" || err?.isTimeout === true,
+      );
+    } finally {
+      server.close();
+    }
+    console.log("✅ Security Test 12 passed: fetchWithSafeRedirects shared deadline across slow hops");
   }
 }
 

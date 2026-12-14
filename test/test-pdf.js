@@ -536,6 +536,30 @@ function runTests() {
         (err) => err?.isUserSafe === true,
       );
 
+      // Zero-dimension malformed WebP fails closed before FFmpeg
+      const zeroDimWebp = Buffer.from("RIFF\x10\x00\x00\x00WEBPJUNK\x04\x00\x00\x00test", "latin1");
+      await assert.rejects(
+        () => buildMergedPdf({ items: [{ kind: "image", buffer: zeroDimWebp, fileName: "bad.webp" }] }),
+        (err) => err?.isUserSafe === true && /could not be read/i.test(err.message),
+      );
+
+      // Streamed filePath rejection cleans up existingJobDir cleanly
+      const streamDir = path.join(TEMP_ROOT, `test_pdf_stream_${crypto.randomUUID()}`);
+      fs.mkdirSync(streamDir, { recursive: true });
+      const streamInput = path.join(streamDir, "input.pdf");
+      fs.writeFileSync(streamInput, "not-a-pdf");
+      await assert.rejects(
+        () =>
+          convertPdfToPngs({
+            filePath: streamInput,
+            fileName: "bad.pdf",
+            existingJobDir: streamDir,
+            existingCleanup: () => fs.promises.rm(streamDir, { recursive: true, force: true }),
+          }),
+        (err) => err?.isUserSafe === true && /not a valid PDF/i.test(err.message),
+      );
+      assert.equal(fs.existsSync(streamDir), false);
+
       const afterTemp = new Set(fs.readdirSync(TEMP_ROOT));
       assert.deepEqual([...afterTemp].filter((d) => !beforeTemp.has(d)), []);
       console.log("✅ Test 7 passed: buildMergedPdf worker isolation, 16 MP cap, timeout kill, & cleanup");

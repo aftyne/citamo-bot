@@ -404,13 +404,15 @@ export async function fetchImageFromUrl(
 }
 
 function buildAnimatedFilter(innerSize, crop, fps, denoise = false) {
-  const prefix = denoise ? `fps=${fps},hqdn3d=1.5:1.5:3:3` : `fps=${fps}`;
+  const dn = denoise ? ',hqdn3d=1.5:1.5:3:3' : '';
   if (innerSize === 512) {
-    return `${prefix},${crop ? CROP_FILTER : FIT_FILTER}`;
+    return crop
+      ? `fps=${fps},scale=512:512:force_original_aspect_ratio=increase,crop=512:512${dn},format=rgba`
+      : `fps=${fps},scale=512:512:force_original_aspect_ratio=decrease${dn},format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
   }
   return crop
-    ? `${prefix},scale=${innerSize}:${innerSize}:force_original_aspect_ratio=increase,crop=${innerSize}:${innerSize},scale=512:512:flags=bilinear,format=rgba`
-    : `${prefix},scale=${innerSize}:${innerSize}:force_original_aspect_ratio=decrease,scale=512:512:force_original_aspect_ratio=decrease:flags=bilinear,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+    ? `fps=${fps},scale=${innerSize}:${innerSize}:force_original_aspect_ratio=increase,crop=${innerSize}:${innerSize}${dn},scale=512:512:flags=bilinear,format=rgba`
+    : `fps=${fps},scale=${innerSize}:${innerSize}:force_original_aspect_ratio=decrease${dn},scale=512:512:force_original_aspect_ratio=decrease:flags=bilinear,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
 }
 
 export async function convertToStickerWebp(

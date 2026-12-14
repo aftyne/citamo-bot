@@ -165,63 +165,82 @@ async function runPoppler(cmd, args, timeoutMs) {
 }
 
 export async function convertPdfToPngs({
+  filePath = "",
   buffer,
   url,
   fileName = "",
   pageRange = null,
   allowLoopbackForTests = false,
+  existingJobDir = null,
+  existingCleanup = null,
 }) {
-  return withJobDir("pdf", async (jobDir, cleanup) => {
+  const execute = async (jobDir, cleanup) => {
     const safeCleanup = () => cleanup().catch(() => {});
 
     let inputPath;
     let rawBase = (fileName || "").replace(/\.pdf$/i, "");
+    let deleteInput = false;
 
-    if (buffer) {
+    if (filePath) {
+      const stat = await fs.promises.stat(filePath);
+      if (stat.size > MAX_PDF_BYTES) {
+        throw userError("PDF is over the 20 MB limit.");
+      }
+      inputPath = filePath;
+      deleteInput = path.resolve(filePath).startsWith(path.resolve(jobDir) + path.sep);
+    } else if (buffer) {
       if (buffer.length > MAX_PDF_BYTES) {
         throw userError("PDF is over the 20 MB limit.");
       }
       inputPath = path.join(jobDir, "input.pdf");
       await fs.promises.writeFile(inputPath, buffer);
+      deleteInput = true;
     } else if (url) {
       const fetched = await fetchPdfFromUrl(url, jobDir, { allowLoopbackForTests });
       inputPath = fetched.inputPath;
       rawBase = rawBase || fetched.baseName;
+      deleteInput = true;
     } else {
       throw userError("No PDF file or URL provided.");
     }
 
-    await assertPdfMagicBytes(inputPath);
+    try {
+      await assertPdfMagicBytes(inputPath);
 
-    const initialInfoArgs = pageRange
-      ? [inputPath]
-      : ["-f", "1", "-l", String(MAX_PDF_PAGES), inputPath];
-    const infoOut = await runPoppler("pdfinfo", initialInfoArgs, PDFINFO_TIMEOUT_MS);
-    const { totalPages, maxEdgePts } = parsePdfInfo(infoOut);
-    const { start, end, truncated } = resolvePageRange(totalPages, pageRange);
+      const initialInfoArgs = pageRange
+        ? [inputPath]
+        : ["-f", "1", "-l", String(MAX_PDF_PAGES), inputPath];
+      const infoOut = await runPoppler("pdfinfo", initialInfoArgs, PDFINFO_TIMEOUT_MS);
+      const { totalPages, maxEdgePts } = parsePdfInfo(infoOut);
+      const { start, end, truncated } = resolvePageRange(totalPages, pageRange);
 
-    let effectiveMaxEdgePts = maxEdgePts;
-    if (pageRange && (start > 1 || end > 1)) {
-      const rangeInfoOut = await runPoppler(
-        "pdfinfo",
-        ["-f", String(start), "-l", String(end), inputPath],
-        PDFINFO_TIMEOUT_MS,
+      let effectiveMaxEdgePts = maxEdgePts;
+      if (pageRange && (start > 1 || end > 1)) {
+        const rangeInfoOut = await runPoppler(
+          "pdfinfo",
+          ["-f", String(start), "-l", String(end), inputPath],
+          PDFINFO_TIMEOUT_MS,
+        );
+        effectiveMaxEdgePts = parsePdfInfo(rangeInfoOut).maxEdgePts || maxEdgePts;
+      }
+
+      const estMaxPx = effectiveMaxEdgePts ? (effectiveMaxEdgePts / 72) * PDF_RENDER_DPI : 0;
+      const scaleArgs =
+        effectiveMaxEdgePts <= 0 || estMaxPx > MAX_RENDER_EDGE_PX
+          ? ["-scale-to", String(MAX_RENDER_EDGE_PX)]
+          : ["-r", String(PDF_RENDER_DPI)];
+
+      const outPrefix = path.join(jobDir, "page");
+      await runPoppler(
+        "pdftoppm",
+        ["-png", ...scaleArgs, "-f", String(start), "-l", String(end), inputPath, outPrefix],
+        PDFTOPPM_TIMEOUT_MS,
       );
-      effectiveMaxEdgePts = parsePdfInfo(rangeInfoOut).maxEdgePts || maxEdgePts;
+    } finally {
+      if (deleteInput) {
+        await fs.promises.unlink(inputPath).catch(() => {});
+      }
     }
-
-    const estMaxPx = effectiveMaxEdgePts ? (effectiveMaxEdgePts / 72) * PDF_RENDER_DPI : 0;
-    const scaleArgs =
-      effectiveMaxEdgePts <= 0 || estMaxPx > MAX_RENDER_EDGE_PX
-        ? ["-scale-to", String(MAX_RENDER_EDGE_PX)]
-        : ["-r", String(PDF_RENDER_DPI)];
-
-    const outPrefix = path.join(jobDir, "page");
-    await runPoppler(
-      "pdftoppm",
-      ["-png", ...scaleArgs, "-f", String(start), "-l", String(end), inputPath, outPrefix],
-      PDFTOPPM_TIMEOUT_MS,
-    );
 
     const files = (await fs.promises.readdir(jobDir))
       .filter((f) => /^page-\d+\.png$/i.test(f))
@@ -256,7 +275,18 @@ export async function convertPdfToPngs({
       truncated,
       cleanup: safeCleanup,
     };
-  });
+  };
+
+  if (existingJobDir && existingCleanup) {
+    try {
+      return await execute(existingJobDir, existingCleanup);
+    } catch (err) {
+      await existingCleanup().catch(() => {});
+      throw err;
+    }
+  }
+
+  return withJobDir("pdf", execute);
 }
 
 export async function buildMergedPdf({

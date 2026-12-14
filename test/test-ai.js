@@ -18,6 +18,7 @@ import {
   formatWibTime,
   isSimpleWakeCall,
   isTrivialAck,
+  MAX_AI_INPUT_CHARS,
   sanitizePushName,
 } from "../lib/ai/handler.js";
 import {
@@ -1635,6 +1636,229 @@ async function runTests() {
     }
 
     console.log("✅ AI Test 10 passed: permanent per-chat + global facts, owner controls, isolation, & persistence");
+  });
+
+  // 11. Prompt cap, per-chat concurrent cooldown + finally cleanup, cross-chat stanzaId isolation, zero-DB friend replies, & tool error redaction
+  await withTempAiDir(async (dir) => {
+    const dbPath = path.join(dir, "hardening.db");
+    const memory = createAiMemory({ dbPath, pruneIntervalMs: 0 });
+    const grp = "120363009999@g.us";
+    const otherGrp = "120363008888@g.us";
+    const alice = "6281110001@s.whatsapp.net";
+    const bob = "6281110002@s.whatsapp.net";
+
+    memory.recordBotMessageId("pian_in_other", otherGrp);
+    memory.recordBotMessageId("pian_in_grp", grp);
+
+    let dbAllowCalls = 0;
+    let dbBotMsgCalls = 0;
+    const origCountAllowed = memory.countAllowed;
+    const origIsAllowed = memory.isAllowed;
+    const origIsBotMsgId = memory.isBotMessageId;
+    memory.countAllowed = (...a) => {
+      dbAllowCalls += 1;
+      return origCountAllowed(...a);
+    };
+    memory.isAllowed = (...a) => {
+      dbAllowCalls += 1;
+      return origIsAllowed(...a);
+    };
+    memory.isBotMessageId = (...a) => {
+      dbBotMsgCalls += 1;
+      return origIsBotMsgId(...a);
+    };
+
+    const llmGate = deferred();
+    const capturedPrompts = [];
+    let failNextCall = false;
+    let nowClock = 50_000;
+
+    const handler = createAiHandler({
+      config: loadAiConfig({
+        AI_ENABLED: "true",
+        AI_API_KEY: "k",
+        AI_DB_PATH: dbPath,
+        AI_DEBOUNCE_MS: "0",
+        AI_CHAT_COOLDOWN_MS: "3000",
+      }),
+      memory,
+      client: {
+        chatCompletion: async ({ messages }) => {
+          capturedPrompts.push(messages[messages.length - 1].content);
+          if (failNextCall) {
+            failNextCall = false;
+            throw new Error("transient llm error");
+          }
+          if (capturedPrompts.length === 1) {
+            await llmGate.promise;
+          }
+          return { content: "oke aman", toolCalls: [] };
+        },
+      },
+      sendSafe: async () => ({ key: { id: `h_${capturedPrompts.length}` } }),
+      getBotIdentity: () => ({ id: "628999000111:1@s.whatsapp.net", lid: "55555:0@lid" }),
+      getQuotedContext,
+      extractStickerMediaNode,
+      extractResizeImageNode,
+      extractCompressMediaNode,
+      commandRunners: {},
+      delayFn: async () => {},
+      stylizeFn: (t) => t,
+      nowFn: () => nowClock,
+    });
+
+    try {
+      // Zero-DB short-circuit on normal group chatter and friend-to-friend quoted replies
+      const mChatter = makeMsg({ remoteJid: grp, participant: alice, text: "eh makan yuk" });
+      assert.equal(
+        handler.handleIncoming({
+          msg: mChatter,
+          content: mChatter.content,
+          remoteJid: grp,
+          senderJid: alice,
+          trimmed: "eh makan yuk",
+        }),
+        false,
+      );
+
+      const mFriendReply = {
+        key: { id: "fr_1", remoteJid: grp, participant: bob },
+        pushName: "Bob",
+        message: {
+          extendedTextMessage: {
+            text: "betul banget",
+            contextInfo: {
+              stanzaId: "friend_msg_99",
+              participant: alice,
+              quotedMessage: { conversation: "hari ini panas" },
+            },
+          },
+        },
+      };
+      mFriendReply.content = mFriendReply.message;
+      assert.equal(
+        handler.handleIncoming({
+          msg: mFriendReply,
+          content: mFriendReply.content,
+          remoteJid: grp,
+          senderJid: bob,
+          trimmed: "betul banget",
+        }),
+        false,
+      );
+      assert.equal(dbAllowCalls, 0, "Normal group chatter and friend replies must make 0 allowlist DB calls");
+      assert.equal(dbBotMsgCalls, 0, "Friend-to-friend replies must make 0 isBotMessageId DB calls");
+
+      // Cross-chat stanzaId isolation: bot msg from otherGrp must NOT trigger in grp
+      const mCrossChat = makeMsg({
+        remoteJid: grp,
+        participant: alice,
+        text: "iya kah?",
+        quotedId: "pian_in_other",
+        quotedMessage: { conversation: "sesuatu" },
+      });
+      assert.equal(
+        handler.handleIncoming({
+          msg: mCrossChat,
+          content: mCrossChat.content,
+          remoteJid: grp,
+          senderJid: alice,
+          trimmed: "iya kah?",
+        }),
+        false,
+      );
+
+      // Prompt length cap + concurrent per-chat cooldown lock + finally release after LLM failure
+      const hugeText = `pian ${"a".repeat(MAX_AI_INPUT_CHARS + 500)}`;
+      const mHuge = makeMsg({ remoteJid: grp, participant: alice, text: hugeText });
+      assert.equal(
+        handler.handleIncoming({
+          msg: mHuge,
+          content: mHuge.content,
+          remoteJid: grp,
+          senderJid: alice,
+          trimmed: hugeText,
+        }),
+        true,
+      );
+      const p1 = handler.flushKey(grp, alice);
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Second user in same group while turn 1 is in-flight must be blocked by activeChats
+      const mConcurrent = makeMsg({ remoteJid: grp, participant: bob, text: "pian halo" });
+      assert.equal(
+        handler.handleIncoming({
+          msg: mConcurrent,
+          content: mConcurrent.content,
+          remoteJid: grp,
+          senderJid: bob,
+          trimmed: "pian halo",
+        }),
+        true,
+      );
+      await handler.flushKey(grp, bob);
+      assert.equal(capturedPrompts.length, 1, "Concurrent group burst must be blocked while active");
+
+      llmGate.resolve();
+      await p1;
+
+      const bodyAfterHeader = capturedPrompts[0].split("\n").slice(1).join("\n");
+      assert.equal(bodyAfterHeader.length, MAX_AI_INPUT_CHARS + 3);
+      assert.ok(bodyAfterHeader.endsWith("..."));
+      const histRow = memory.getHistory(grp).find((r) => r.role === "user");
+      assert.equal(histRow.content, capturedPrompts[0]);
+
+      // Verify activeChats is always released in finally even when LLM throws
+      nowClock += 4000;
+      failNextCall = true;
+      const mFail = makeMsg({ remoteJid: grp, participant: alice, text: "pian test fail" });
+      handler.handleIncoming({
+        msg: mFail,
+        content: mFail.content,
+        remoteJid: grp,
+        senderJid: alice,
+        trimmed: "pian test fail",
+      });
+      await handler.flushKey(grp, alice);
+
+      nowClock += 4000;
+      const mRecover = makeMsg({ remoteJid: grp, participant: bob, text: "pian test recover" });
+      handler.handleIncoming({
+        msg: mRecover,
+        content: mRecover.content,
+        remoteJid: grp,
+        senderJid: bob,
+        trimmed: "pian test recover",
+      });
+      await handler.flushKey(grp, bob);
+      assert.equal(capturedPrompts.length, 3, "activeChats must unlock cleanly after LLM error");
+
+      // executeToolCall must mask raw non-isUserSafe internal errors
+      const internalErrRes = await executeToolCall(
+        {
+          function: {
+            name: "download_media",
+            arguments: JSON.stringify({ url: "https://youtube.com/watch?v=abc" }),
+          },
+        },
+        {
+          msg: makeMsg(),
+          senderJid: alice,
+          mediaContext: {},
+          commandRunners: {
+            download: async () => {
+              throw new Error("ENOENT: /app/temp/internal_secret_path");
+            },
+          },
+          checkJobRateLimit: () => ({ limited: false }),
+          assertSafeUrl: async () => new URL("https://youtube.com/watch?v=abc"),
+        },
+      );
+      assert.deepEqual(internalErrRes, { ok: false, error: "Media command failed." });
+    } finally {
+      handler.shutdown();
+    }
+    console.log("✅ AI Test 11 passed: prompt cap, per-chat cooldown/finally lock, cross-chat guard, zero-DB replies, & error masking");
   });
 }
 
