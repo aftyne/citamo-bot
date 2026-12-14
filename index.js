@@ -38,6 +38,7 @@ import { createStickerHandlers } from "./lib/commands/sticker.js";
 import { createAiClient } from "./lib/ai/client.js";
 import { loadAiConfig, normalizeJidId } from "./lib/ai/config.js";
 import { createAiHandler } from "./lib/ai/handler.js";
+import { HELP_TEXT, lookupCommandGuide } from "./lib/command-guide.js";
 
 installSoundStickerProtoPatch(proto);
 
@@ -52,28 +53,6 @@ const MAX_RECONNECT_DELAY_MS = 60_000;
 const HELP_COOLDOWN_MS = 10_000;
 const MAX_SENT_IDS = 200;
 const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc", ".crs", ".ccomp"]);
-const HELP_TEXT = `*Citamo Bot commands*
-
-*Video & audio*
-\`.c <url>\`: HD video or photo carousel
-\`.cs <url>\`: Status HD video (auto-splits over 60s)
-\`.cclip [range] [url]\` (\`.cc\`): Clip a video (reply, caption, or URL)
-\`.cdl <url>\`: Pick MP4 or MP3
-\`.cdl mp4 <url>\` / \`.cdl mp3 <url>\`: Direct download
-
-*Stickers* _(reply, caption, or URL)_
-\`.csc [crop] [nobg] [url]\`: Static or animated sticker
-\`.cscs [crop] [1-10s] [url]\`: Sticker with sound (default 6s)
-\`.cimg\`: Sticker to PNG _(reply)_
-\`.cvid\` / \`.cgif\`: Animated sticker to MP4 or GIF _(reply)_
-
-*Images & PDF* _(reply, caption, or URL)_
-\`.crs [5-99%] [img] [url]\`: Resize image by percentage
-\`.ccomp [size] [img|vid]\`: Compress image or video to target size
-\`.cpdf [fit] [name]\`: Combine images and/or PDFs into one PDF
-\`.cpng [pages] [img] [url]\`: PDF to PNG
-
-Sites: YouTube, TikTok, Instagram, Facebook, X, Reddit, Pinterest, SoundCloud.`;
 
 const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || "warn" });
 
@@ -828,6 +807,34 @@ const aiHandler = createAiHandler({
     soundSticker: stickerCmd.runToolSoundSticker,
     resize: resizeCmd.runToolResize,
     compress: compressCmd.runToolCompress,
+    guide: async (msg, { topic }) => {
+      const res = lookupCommandGuide(topic);
+      if (res.kind === "all") {
+        const jid = msg.key.remoteJid;
+        const now = Date.now();
+        const existingHelp = helpCooldowns.get(jid);
+        if (existingHelp && now - existingHelp.at < HELP_COOLDOWN_MS) {
+          return {
+            ok: true,
+            sent_list: false,
+            note: "The full command list was just sent a moment ago. Briefly tell the user to check the list right above.",
+          };
+        }
+        helpCooldowns.set(jid, { at: now });
+        await sendSafe(jid, { text: res.helpText }, { quoted: msg });
+        return {
+          ok: true,
+          sent_list: true,
+          note: "Sent the full formatted command list to the chat. Reply with a short casual 1-sentence note without repeating the list.",
+        };
+      }
+      return {
+        ok: true,
+        sent_list: false,
+        guide: res.text,
+        note: "Explain this casually in your normal tone with the exact command syntax and an example.",
+      };
+    },
   },
 });
 

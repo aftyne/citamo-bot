@@ -31,6 +31,7 @@ import {
 } from "../lib/ai/memory.js";
 import { stylizeCasualIndo } from "../lib/ai/style.js";
 import { executeToolCall, validateToolCall } from "../lib/ai/tools.js";
+import { COMMAND_GUIDES, HELP_TEXT, lookupCommandGuide } from "../lib/command-guide.js";
 
 function makeMsg({
   id = `msg_${crypto.randomUUID().slice(0, 8)}`,
@@ -2129,6 +2130,83 @@ async function runTests() {
 
     console.log("✅ AI Test 12 passed: link stickers, sound stickers, SSRF guard, & audio wiring");
   });
+
+  // 13. get_command_guide lookup, validation, rate-limit bypass, & hygiene
+  {
+    assert.equal(lookupCommandGuide("all").kind, "all");
+    assert.equal(lookupCommandGuide("").helpText, HELP_TEXT);
+    assert.equal(lookupCommandGuide("fitur").kind, "all");
+
+    const cscsGuide = lookupCommandGuide(".cscs");
+    assert.equal(cscsGuide.kind, "single");
+    assert.match(cscsGuide.text, /\.cscs/);
+
+    const cpdfGuide = lookupCommandGuide("cpdf");
+    assert.equal(cpdfGuide.kind, "single");
+    assert.match(cpdfGuide.text, /100 pages/);
+
+    assert.equal(lookupCommandGuide("cc").entries[0].id, "cclip");
+    assert.match(lookupCommandGuide("crs").text, /5-99%/);
+    assert.match(lookupCommandGuide("ccomp").text, /\.ccomp/);
+    assert.match(lookupCommandGuide("cpng").text, /\.cpng/);
+    assert.match(lookupCommandGuide("cimg").text, /\.cimg/);
+    assert.match(lookupCommandGuide("forget").text, /\/pian forget/);
+
+    const stickerCat = lookupCommandGuide("sticker");
+    assert.equal(stickerCat.kind, "category");
+    assert.ok(stickerCat.entries.some((e) => e.id === "csc"));
+    assert.ok(stickerCat.entries.some((e) => e.id === "cscs"));
+
+    const pdfCat = lookupCommandGuide("pdf");
+    assert.equal(pdfCat.kind, "category");
+    assert.ok(pdfCat.entries.some((e) => e.id === "cpdf"));
+    assert.ok(pdfCat.entries.some((e) => e.id === "cpng"));
+
+    assert.equal(lookupCommandGuide("nonexistent_xyz").kind, "not_found");
+
+    // No owner-only admin commands or em dashes (U+2014) in public guide text
+    assert.doesNotMatch(HELP_TEXT, /\/pian allow|\/pian fact|\u2014/);
+    for (const entry of COMMAND_GUIDES) {
+      const combined = `${entry.syntax}\n${entry.summary}\n${entry.example}`;
+      assert.doesNotMatch(combined, /\/pian allow|\/pian fact|\u2014/);
+    }
+
+    assert.deepEqual(validateToolCall("get_command_guide", {}, {}), {
+      ok: true,
+      name: "get_command_guide",
+      args: { topic: "all" },
+    });
+    assert.deepEqual(validateToolCall("get_command_guide", { topic: "cpdf" }, {}), {
+      ok: true,
+      name: "get_command_guide",
+      args: { topic: "cpdf" },
+    });
+    assert.equal(validateToolCall("get_command_guide", { topic: 123 }, {}).ok, false);
+    assert.equal(validateToolCall("get_command_guide", { topic: "a".repeat(81) }, {}).ok, false);
+
+    // Must bypass heavy job rate limit and route cleanly to commandRunners.guide
+    let routedTopic = null;
+    const guideExec = await executeToolCall(
+      { function: { name: "get_command_guide", arguments: JSON.stringify({ topic: "cscs" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: {
+          guide: async (_m, args) => {
+            routedTopic = args.topic;
+            return { ok: true, guide: "ok" };
+          },
+        },
+        checkJobRateLimit: () => ({ limited: true, shouldWarn: false }),
+      },
+    );
+    assert.equal(guideExec.ok, true);
+    assert.equal(routedTopic, "cscs");
+    assert.match(buildSystemPrompt("Pian"), /get_command_guide/);
+
+    console.log("✅ AI Test 13 passed: get_command_guide lookup, validation, rate-limit bypass, & hygiene");
+  }
 }
 
 runTests().catch((err) => {
