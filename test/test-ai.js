@@ -20,7 +20,12 @@ import {
   isTrivialAck,
   sanitizePushName,
 } from "../lib/ai/handler.js";
-import { createAiMemory } from "../lib/ai/memory.js";
+import {
+  createAiMemory,
+  GLOBAL_FACT_SCOPE,
+  MAX_FACT_LENGTH,
+  MAX_FACTS_PER_SCOPE,
+} from "../lib/ai/memory.js";
 import { stylizeCasualIndo } from "../lib/ai/style.js";
 import { executeToolCall, validateToolCall } from "../lib/ai/tools.js";
 
@@ -1411,6 +1416,226 @@ async function runTests() {
 
     console.log("✅ AI Test 9 passed: simple wake 2-bubble cap, DM fromMe isolation, & WIB time context");
   }
+
+  // 10. Permanent per-chat + global facts, owner commands, scoping, & persistence
+  await withTempAiDir(async (dir) => {
+    const dbPath = path.join(dir, "facts.db");
+    const owner = "628777@s.whatsapp.net";
+    const otherUser = "628000@s.whatsapp.net";
+    const grpA = "1203630001@g.us";
+    const grpB = "1203630002@g.us";
+    const grpEmpty = "1203630003@g.us";
+    const replies = [];
+    const capturedSystems = [];
+
+    const makeFactHandler = () =>
+      createAiHandler({
+        config: loadAiConfig({
+          AI_ENABLED: "true",
+          AI_API_KEY: "k",
+          AI_DB_PATH: dbPath,
+          AI_DEBOUNCE_MS: "0",
+          AI_CHAT_COOLDOWN_MS: "0",
+          AI_OWNER_JIDS: owner,
+        }),
+        client: {
+          chatCompletion: async ({ messages }) => {
+            capturedSystems.push(messages[0].content);
+            return { content: "oke siap", toolCalls: [] };
+          },
+        },
+        sendSafe: async (jid, payload) => {
+          replies.push({ jid, text: payload.text });
+          return { key: { id: `f_${replies.length}` } };
+        },
+        getQuotedContext,
+        extractStickerMediaNode,
+        extractResizeImageNode,
+        extractCompressMediaNode,
+        commandRunners: {},
+        delayFn: async () => {},
+        stylizeFn: (t) => t,
+      });
+
+    let handler = makeFactHandler();
+    try {
+      // Non-owner blocked on remember, facts, fact edit, fact del
+      for (const args of [
+        ["remember", "secret"],
+        ["facts"],
+        ["fact", "edit", "1", "hacked"],
+        ["fact", "del", "1"],
+      ]) {
+        await handler.handleControlCommand({
+          msg: makeMsg({ remoteJid: grpA, participant: otherUser }),
+          remoteJid: grpA,
+          senderJid: otherUser,
+          args,
+        });
+        assert.match(replies.at(-1).text, /Only the bot owner/i);
+      }
+
+      // Clean chat with zero facts omits facts block from system prompt
+      const mEmpty = makeMsg({ remoteJid: grpEmpty, participant: otherUser, text: "pian" });
+      handler.handleIncoming({
+        msg: mEmpty,
+        content: mEmpty.content,
+        remoteJid: grpEmpty,
+        senderJid: otherUser,
+        trimmed: "pian",
+      });
+      await handler.flushKey(grpEmpty, otherUser);
+      assert.equal(capturedSystems.at(-1).includes("Saved long-term facts"), false);
+
+      // Owner adds global fact and per-chat facts in Group A and Group B
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["remember", "global", "owner", "bot", "namanya", "aftiyan"],
+      });
+      assert.match(replies.at(-1).text, /Saved global fact #1: owner bot namanya aftiyan/);
+
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["remember", "ini", "grup", "kampus", "A"],
+      });
+      assert.match(replies.at(-1).text, /Saved fact #2 for this chat: ini grup kampus A/);
+
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpB, participant: owner }),
+        remoteJid: grpB,
+        senderJid: owner,
+        args: ["fact", "add", "ini", "grup", "kerja", "B"],
+      });
+      assert.match(replies.at(-1).text, /Saved fact #3 for this chat: ini grup kerja B/);
+
+      // Prompt injection isolation: Group A sees global + Group A (not Group B); Group B sees global + Group B
+      const mA = makeMsg({ remoteJid: grpA, participant: otherUser, text: "pian" });
+      handler.handleIncoming({
+        msg: mA,
+        content: mA.content,
+        remoteJid: grpA,
+        senderJid: otherUser,
+        trimmed: "pian",
+      });
+      await handler.flushKey(grpA, otherUser);
+      const sysA = capturedSystems.at(-1);
+      assert.match(sysA, /- \[global\] owner bot namanya aftiyan/);
+      assert.match(sysA, /- \[this chat\] ini grup kampus A/);
+      assert.equal(sysA.includes("ini grup kerja B"), false);
+
+      const mB = makeMsg({ remoteJid: grpB, participant: otherUser, text: "pian" });
+      handler.handleIncoming({
+        msg: mB,
+        content: mB.content,
+        remoteJid: grpB,
+        senderJid: otherUser,
+        trimmed: "pian",
+      });
+      await handler.flushKey(grpB, otherUser);
+      const sysB = capturedSystems.at(-1);
+      assert.match(sysB, /- \[global\] owner bot namanya aftiyan/);
+      assert.match(sysB, /- \[this chat\] ini grup kerja B/);
+      assert.equal(sysB.includes("ini grup kampus A"), false);
+
+      // List facts in Group A shows #1 (global) and #2 (Group A), not #3
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["facts"],
+      });
+      assert.match(replies.at(-1).text, /#1 owner bot namanya aftiyan/);
+      assert.match(replies.at(-1).text, /#2 ini grup kampus A/);
+      assert.equal(replies.at(-1).text.includes("#3"), false);
+
+      // Edit/delete scoping: Group A cannot edit or delete Group B's fact #3
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["fact", "edit", "3", "tampered"],
+      });
+      assert.match(replies.at(-1).text, /Fact #3 was not found/i);
+
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["fact", "del", "3"],
+      });
+      assert.match(replies.at(-1).text, /Fact #3 was not found/i);
+
+      // Group A CAN edit its own fact #2 and global fact #1, and delete fact #2
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["fact", "edit", "2", "ini", "grup", "informatika"],
+      });
+      assert.match(replies.at(-1).text, /Updated fact #2: ini grup informatika/);
+
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["fact", "del", "2"],
+      });
+      assert.match(replies.at(-1).text, /Deleted fact #2/);
+      assert.equal(handler.getMemory().listFacts(grpA).length, 0);
+
+      // Validation caps: >200 chars & 21st fact in scope rejected cleanly
+      const tooLong = "x".repeat(MAX_FACT_LENGTH + 1);
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["remember", tooLong],
+      });
+      assert.match(replies.at(-1).text, /too long/i);
+
+      for (let i = 1; i <= MAX_FACTS_PER_SCOPE; i++) {
+        const res = handler.getMemory().addFact(grpA, `fact_${i}`, "owner");
+        assert.equal(res.ok, true);
+      }
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["remember", "overflow"],
+      });
+      assert.match(replies.at(-1).text, /Fact limit reached/i);
+
+      // /pian reset and 30-day prune do NOT wipe saved facts
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["reset"],
+      });
+      handler.getMemory().pruneOldRows(Date.now() + 30 * 86_400_000);
+      assert.equal(handler.getMemory().listFacts(GLOBAL_FACT_SCOPE).length, 1);
+      assert.equal(handler.getMemory().listFacts(grpA).length, MAX_FACTS_PER_SCOPE);
+      assert.equal(handler.getMemory().listFacts(grpB).length, 1);
+    } finally {
+      handler.shutdown();
+    }
+
+    // Reopen fresh memory verifies SQLite persistence across restarts
+    const reopened = createAiMemory({ dbPath, pruneIntervalMs: 0 });
+    try {
+      const grpBFacts = reopened.getFactsForChat(grpB);
+      assert.equal(grpBFacts.global[0].fact, "owner bot namanya aftiyan");
+      assert.equal(grpBFacts.chat[0].fact, "ini grup kerja B");
+    } finally {
+      reopened.close();
+    }
+
+    console.log("✅ AI Test 10 passed: permanent per-chat + global facts, owner controls, isolation, & persistence");
+  });
 }
 
 runTests().catch((err) => {
