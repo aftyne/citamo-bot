@@ -2211,6 +2211,107 @@ async function runTests() {
 
     console.log("✅ AI Test 13 passed: get_command_guide lookup, validation, rate-limit bypass, & hygiene");
   }
+
+  // 14. Owner-only global reset (/pian reset all|global & /pian forget all|global)
+  await withTempAiDir(async (dir) => {
+    const dbPath = path.join(dir, "global-reset.db");
+    const memory = createAiMemory({ dbPath, pruneIntervalMs: 0 });
+    const dm = "628111@s.whatsapp.net";
+    const grpA = "1203630001@g.us";
+    const grpB = "1203630002@g.us";
+    const owner = "628777@s.whatsapp.net";
+    const groupAdmin = "628888@s.whatsapp.net";
+    const replies = [];
+
+    const handler = createAiHandler({
+      config: loadAiConfig({
+        AI_ENABLED: "true",
+        AI_API_KEY: "k",
+        AI_DB_PATH: dbPath,
+        AI_OWNER_JIDS: owner,
+      }),
+      memory,
+      client: { chatCompletion: async () => ({ content: "ok", toolCalls: [] }) },
+      sendSafe: async (jid, payload) => {
+        replies.push({ jid, text: payload.text });
+        return { key: { id: `gr_${replies.length}` } };
+      },
+      isGroupAdmin: async (_chatId, sender) => sender === groupAdmin,
+      getQuotedContext,
+      getBotIdentity: () => ({ id: "628999000111@s.whatsapp.net", lid: "", name: "aftiyan" }),
+      extractStickerMediaNode,
+      extractResizeImageNode,
+      extractCompressMediaNode,
+      commandRunners: {},
+    });
+
+    try {
+      memory.appendMessage({ chatId: dm, senderId: dm, senderName: "A", role: "user", content: "hi dm" });
+      memory.appendMessage({ chatId: grpA, senderId: groupAdmin, senderName: "B", role: "user", content: "hi a" });
+      memory.appendMessage({ chatId: grpB, senderId: owner, senderName: "C", role: "user", content: "hi b" });
+      memory.recordBotMessageId("bot_dm_1", dm);
+      memory.recordBotMessageId("bot_grpa_1", grpA);
+      memory.addFact(GLOBAL_FACT_SCOPE, "pian likes snacks", "owner");
+      memory.addFact(grpA, "group a rule", "owner");
+      memory.addAllowed("group", grpA, "owner");
+      memory.consumeDailyQuota("628111", 40, "2026-12-15");
+
+      // Non-owner DM user cannot run /pian reset all
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: dm }),
+        remoteJid: dm,
+        senderJid: dm,
+        args: ["reset", "all"],
+      });
+      assert.match(replies.at(-1).text, /Only the bot owner/i);
+      assert.equal(memory.getHistory(dm).length, 1);
+
+      // Group admin (non-owner) cannot run /pian forget global
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: groupAdmin }),
+        remoteJid: grpA,
+        senderJid: groupAdmin,
+        args: ["forget", "global"],
+      });
+      assert.match(replies.at(-1).text, /Only the bot owner/i);
+      assert.equal(memory.getHistory(grpA).length, 1);
+      assert.equal(memory.getHistory(grpB).length, 1);
+
+      // Owner can run /pian reset global -> clears all chats & bot msg IDs, preserves facts/allowlist/quota
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["reset", "global"],
+      });
+      assert.match(replies.at(-1).text, /semua chat/i);
+      assert.equal(memory.getHistory(dm).length, 0);
+      assert.equal(memory.getHistory(grpA).length, 0);
+      assert.equal(memory.getHistory(grpB).length, 0);
+      assert.equal(memory.isBotMessageId("bot_dm_1", dm), false);
+      assert.equal(memory.isBotMessageId("bot_grpa_1", grpA), false);
+
+      const keptFacts = memory.getFactsForChat(grpA);
+      assert.equal(keptFacts.global.length, 1);
+      assert.equal(keptFacts.chat.length, 1);
+      assert.equal(memory.isAllowed("group", grpA), true);
+      assert.equal(memory.consumeDailyQuota("628111", 40, "2026-12-15").count, 2);
+
+      // Also verify /pian forget all with fromMe=true
+      memory.appendMessage({ chatId: dm, senderId: dm, senderName: "A", role: "user", content: "again" });
+      await handler.handleControlCommand({
+        msg: { key: { id: "from_me_reset", remoteJid: dm, fromMe: true }, message: { conversation: "/pian forget all" } },
+        remoteJid: dm,
+        senderJid: dm,
+        args: ["forget", "all"],
+      });
+      assert.equal(memory.getHistory(dm).length, 0);
+
+      console.log("✅ AI Test 14 passed: owner-only global reset (/pian reset all|global)");
+    } finally {
+      handler.shutdown();
+    }
+  });
 }
 
 runTests().catch((err) => {
