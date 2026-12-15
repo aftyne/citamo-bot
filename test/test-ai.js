@@ -1154,6 +1154,10 @@ async function runTests() {
 
     // Exclamation mark prompt rule & narrow friendly-greeting fallback
     const sysPrompt = buildSystemPrompt("Pian");
+    assert.match(sysPrompt, /male pink plushie/i);
+    assert.match(sysPrompt, /cowok/i);
+    assert.match(sysPrompt, /never mention "babi" or "pig"/i);
+    assert.match(sysPrompt, /Do not randomly bring up being a plushie/i);
     assert.match(sysPrompt, /exclamation marks/i);
     assert.match(sysPrompt, /irritated|fed up/i);
     assert.doesNotMatch(sysPrompt, /deadpan humor/i);
