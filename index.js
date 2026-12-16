@@ -52,7 +52,7 @@ const RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
 const HELP_COOLDOWN_MS = 10_000;
 const MAX_SENT_IDS = 200;
-const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc", ".crs", ".ccomp"]);
+const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cst", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc", ".crs", ".ccomp"]);
 
 const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || "warn" });
 
@@ -805,6 +805,7 @@ const aiHandler = createAiHandler({
     clip: clipCmd.runToolClip,
     sticker: stickerCmd.runToolSticker,
     soundSticker: stickerCmd.runToolSoundSticker,
+    textSticker: stickerCmd.runToolTextSticker,
     resize: resizeCmd.runToolResize,
     compress: compressCmd.runToolCompress,
     guide: async (msg, { topic }) => {
@@ -929,7 +930,7 @@ async function startSock() {
       activeSock = sock;
       reconnectAttempt = 0;
       startHeartbeat();
-      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .cclip, .crs, .ccomp, .cpdf, .csc, .cscs, .cdl, .cpng, and .chelp");
+      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .cclip, .crs, .ccomp, .cpdf, .csc, .cscs, .cst, .cdl, .cpng, and .chelp");
     }
     if (connection === "close") {
       activeSock = null;
@@ -1044,6 +1045,8 @@ async function startSock() {
         stickerCmd.handleSticker(msg, content, tokens.slice(1));
       } else if (cmd === ".cscs") {
         stickerCmd.handleSoundSticker(msg, content, menuKey, tokens.slice(1));
+      } else if (cmd === ".cst") {
+        stickerCmd.handleTextSticker(msg, content, trimmed.slice(cmd.length).trim());
       } else if (cmd === ".cimg" || cmd === ".cvid" || cmd === ".cgif") {
         stickerCmd.handleStickerToMedia(msg, content, cmd);
       } else if (cmd === ".cpng") {

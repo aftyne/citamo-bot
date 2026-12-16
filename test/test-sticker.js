@@ -13,6 +13,13 @@ import {
   parseStickerArgs,
   removeSolidBackgroundRgba,
 } from "../sticker.js";
+import {
+  createTextSticker,
+  layoutTextSticker,
+  parseTtfMetrics,
+  resolveTextStickerFont,
+  sanitizeTextStickerInput,
+} from "../lib/text-sticker.js";
 
 function execFilePromise(cmd, args) {
   return new Promise((resolve, reject) => {
@@ -206,6 +213,54 @@ async function runTests() {
     }
   }
 
+  // 5a. Text sticker sanitization & TTF layout unit tests
+  {
+    assert.equal(sanitizeTextStickerInput("  serah 😭   gua\n  Lah  "), "serah gua\nLah");
+    assert.throws(
+      () => sanitizeTextStickerInput("😭😭😭"),
+      (err) => err?.isUserSafe === true && /emojis/i.test(err.message),
+    );
+    assert.throws(
+      () => sanitizeTextStickerInput("a".repeat(121)),
+      (err) => err?.isUserSafe === true && /120/.test(err.message),
+    );
+
+    const fontInfo = resolveTextStickerFont();
+    const metrics = parseTtfMetrics(fontInfo.fontPath);
+    const layout = layoutTextSticker("cuek banget kayak gpernah manggil sayang aja", metrics, {
+      canvasW: 512,
+      canvasH: 512,
+      marginX: 40,
+    });
+    assert.ok(layout.words.length === 7);
+    assert.ok(layout.fontSize >= 22);
+
+    // Verify per-line justification & single-word left alignment
+    const byLine = new Map();
+    for (const w of layout.words) {
+      if (!byLine.has(w.baselineY)) byLine.set(w.baselineY, []);
+      byLine.get(w.baselineY).push(w);
+    }
+    for (const lineWords of byLine.values()) {
+      assert.equal(lineWords[0].x, layout.marginX);
+      if (lineWords.length >= 2) {
+        const last = lineWords[lineWords.length - 1];
+        const rightEdge = last.x + last.width;
+        assert.ok(Math.abs(rightEdge - (layout.marginX + layout.innerW)) <= 2);
+      }
+    }
+
+    // Manual line break & long unbroken word hard-split
+    const manualLayout = layoutTextSticker("shibal\nanyyeong", metrics, { canvasW: 512, canvasH: 512, marginX: 40 });
+    assert.equal(manualLayout.lines.length, 2);
+    const longWordLayout = layoutTextSticker("a".repeat(80), metrics, { canvasW: 512, canvasH: 512, marginX: 40 });
+    assert.ok(longWordLayout.lines.length >= 2);
+    for (const w of longWordLayout.words) {
+      assert.ok(w.width <= longWordLayout.innerW + 1);
+    }
+    console.log("✅ Sticker Test 5a passed: sanitizeTextStickerInput & justified layoutTextSticker");
+  }
+
   // 3. Live FFmpeg createSticker transparency & nobg integration
   {
     let hasFfmpeg = false;
@@ -341,10 +396,43 @@ async function runTests() {
       assert.ok(pixelAlphaAt(decodedAnimTrans, 512, 256, 256) > 240);
 
       console.log("✅ Sticker Test 3 passed: live ffmpeg PNG/GIF transparency, JPEG nobg, animated reject, & busy-bg reject");
+
+      // 5b. Live FFmpeg text sticker rendering & filter-injection safety
+      for (const [idx, sample] of [
+        "cuek banget kayak gpernah manggil sayang aja",
+        "serah gua lah",
+        "100% %{pts}:test 'q' [a];b=c\\d",
+      ].entries()) {
+        const webpBuf = await createTextSticker(sample);
+        assert.ok(webpBuf.length > 0 && webpBuf.length <= 100 * 1024);
+        assert.equal(webpBuf.subarray(0, 4).toString("ascii"), "RIFF");
+        assert.ok(webpBuf.includes(Buffer.from("EXIF")));
+
+        const imgMeta = new webp.Image();
+        await imgMeta.load(webpBuf);
+        assert.equal(imgMeta.hasAnim, false);
+
+        const rgba = await decodeWebpToRgba(webpBuf, tmpDir, `text_st_${idx}`);
+        assert.equal(rgba.length, 512 * 512 * 4);
+        // Top-left corner is white background
+        assert.equal(rgba[0], 255);
+        assert.equal(rgba[1], 255);
+        assert.equal(rgba[2], 255);
+        assert.equal(rgba[3], 255);
+        // At least some dark text pixels exist
+        let darkCount = 0;
+        for (let p = 0; p < rgba.length; p += 4) {
+          if (rgba[p] < 80 && rgba[p + 1] < 80 && rgba[p + 2] < 80) darkCount++;
+        }
+        assert.ok(darkCount > 100, `Expected dark text pixels for sample ${idx}, got ${darkCount}`);
+      }
+      console.log("✅ Sticker Test 5b passed: live ffmpeg text sticker rendering & injection safety");
     } finally {
       await fs.promises.rm(tmpDir, { recursive: true, force: true });
       const afterDirs = new Set(fs.existsSync(TEMP_ROOT) ? fs.readdirSync(TEMP_ROOT) : []);
-      const leaked = [...afterDirs].filter((d) => !beforeDirs.has(d) && d.startsWith("sticker_"));
+      const leaked = [...afterDirs].filter(
+        (d) => !beforeDirs.has(d) && (d.startsWith("sticker_") || d.startsWith("textsticker_")),
+      );
       assert.deepEqual(leaked, []);
     }
   }

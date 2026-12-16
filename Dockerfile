@@ -7,6 +7,7 @@ RUN apt-get update && \
       ca-certificates \
       ffmpeg \
       fonts-dejavu-core \
+      fonts-liberation-sans-narrow \
       poppler-utils \
       python3 \
       python3-venv \

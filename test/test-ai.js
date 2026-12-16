@@ -2209,6 +2209,40 @@ async function runTests() {
     assert.equal(routedTopic, "cscs");
     assert.match(buildSystemPrompt("Pian"), /get_command_guide/);
 
+    // make_text_sticker validation, routing, & .cst command guide
+    assert.equal(validateToolCall("make_text_sticker", { text: 123 }, {}).ok, false);
+    assert.equal(validateToolCall("make_text_sticker", { text: "😭" }, {}).ok, false);
+    assert.equal(validateToolCall("make_text_sticker", { text: "a".repeat(121) }, {}).ok, false);
+    assert.deepEqual(validateToolCall("make_text_sticker", { text: "  serah gua lah  " }, {}), {
+      ok: true,
+      name: "make_text_sticker",
+      args: { text: "serah gua lah" },
+    });
+
+    let routedTextSticker = null;
+    const textStickerExec = await executeToolCall(
+      { function: { name: "make_text_sticker", arguments: JSON.stringify({ text: "serah gua lah" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: {
+          textSticker: async (_m, args) => {
+            routedTextSticker = args.text;
+            return { ok: true, summary: "Created and sent text sticker." };
+          },
+        },
+        checkJobRateLimit: () => ({ limited: false }),
+      },
+    );
+    assert.equal(textStickerExec.ok, true);
+    assert.equal(routedTextSticker, "serah gua lah");
+    assert.equal(lookupCommandGuide("cst").entries[0].id, "cst");
+    assert.notEqual(lookupCommandGuide("ctext").entries?.[0]?.id, "cst");
+    assert.doesNotMatch(HELP_TEXT, /ctext/i);
+    assert.ok(lookupCommandGuide("brat").entries.some((e) => e.id === "cst"));
+    assert.match(buildSystemPrompt("Pian"), /make_text_sticker/);
+
     console.log("✅ AI Test 13 passed: get_command_guide lookup, validation, rate-limit bypass, & hygiene");
   }
 
