@@ -24,6 +24,7 @@ import {
   run,
   TEMP_ROOT,
   userError,
+  withJobDir,
 } from "./downloader.js";
 import {
   assertValidWhatsAppMediaTarget,
@@ -39,7 +40,14 @@ import { createStickerHandlers } from "./lib/commands/sticker.js";
 import { createAiClient } from "./lib/ai/client.js";
 import { loadAiConfig, normalizeJidId } from "./lib/ai/config.js";
 import { createAiHandler } from "./lib/ai/handler.js";
-import { inspectImageBuffer, inspectUrlContent, MAX_INSPECT_IMAGE_BYTES } from "./lib/ai/inspect.js";
+import {
+  inspectAudioFile,
+  inspectImageBuffer,
+  inspectUrlContent,
+  MAX_INSPECT_AUDIO_BYTES,
+  MAX_INSPECT_AUDIO_SECONDS,
+  MAX_INSPECT_IMAGE_BYTES,
+} from "./lib/ai/inspect.js";
 import { HELP_TEXT, lookupCommandGuide } from "./lib/command-guide.js";
 
 installSoundStickerProtoPatch(proto);
@@ -570,6 +578,51 @@ export function extractInspectImageNode(unwrapped) {
   return null;
 }
 
+const INSPECT_AUDIO_DOC_MIMES = new Set([
+  "audio/ogg",
+  "audio/opus",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/mp4",
+  "audio/x-m4a",
+  "audio/aac",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/flac",
+  "audio/webm",
+  "audio/amr",
+  "audio/3gpp",
+]);
+
+export function extractInspectAudioNode(unwrapped) {
+  if (!unwrapped) return null;
+  if (unwrapped.audioMessage) {
+    if (unwrapped.audioMessage.viewOnce === true) return null;
+    return {
+      kind: unwrapped.audioMessage.ptt ? "voice_note" : "audio",
+      mime: unwrapped.audioMessage.mimetype || "audio/ogg",
+      fileLength: Number(unwrapped.audioMessage.fileLength || 0),
+      seconds: Number(unwrapped.audioMessage.seconds || 0),
+      ptt: Boolean(unwrapped.audioMessage.ptt),
+    };
+  }
+  if (unwrapped.documentMessage) {
+    const doc = unwrapped.documentMessage;
+    const rawMime = (doc.mimetype || "").split(";")[0].trim().toLowerCase();
+    const fileName = doc.fileName || "";
+    if (INSPECT_AUDIO_DOC_MIMES.has(rawMime) || /\.(ogg|opus|mp3|m4a|wav|aac|flac|amr)$/i.test(fileName)) {
+      return {
+        kind: "audio",
+        mime: rawMime || "audio/mpeg",
+        fileLength: Number(doc.fileLength || 0),
+        seconds: 0,
+        ptt: false,
+      };
+    }
+  }
+  return null;
+}
+
 function extractPdfDocumentNode(unwrapped) {
   const doc = unwrapped?.documentMessage;
   if (!doc) return null;
@@ -735,6 +788,14 @@ export function extractCompressMediaNode(unwrapped) {
   return null;
 }
 
+function isViewOnceMessage(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  if (raw.viewOnceMessage || raw.viewOnceMessageV2 || raw.viewOnceMessageV2Extension) return true;
+  if (raw.ephemeralMessage?.message) return isViewOnceMessage(raw.ephemeralMessage.message);
+  if (raw.audioMessage?.viewOnce || raw.imageMessage?.viewOnce || raw.videoMessage?.viewOnce) return true;
+  return false;
+}
+
 export function getQuotedContext(msg, content = extractMessageContent(msg?.message)) {
   if (!content) return null;
   const contextInfo =
@@ -752,6 +813,7 @@ export function getQuotedContext(msg, content = extractMessageContent(msg?.messa
   return {
     contextInfo,
     quotedMessage,
+    isViewOnce: isViewOnceMessage(contextInfo.quotedMessage),
     quotedTargetMsg: {
       key: {
         remoteJid: msg?.key?.remoteJid,
@@ -889,6 +951,7 @@ const aiHandler = createAiHandler({
   extractStickerMediaNode,
   extractAudioMediaNode,
   extractInspectImageNode,
+  extractInspectAudioNode,
   extractResizeImageNode,
   extractCompressMediaNode,
   commandRunners: {
@@ -911,6 +974,33 @@ const aiHandler = createAiHandler({
         );
         return inspectImageBuffer(buf, { mime: mediaInfo.mime, kind: mediaInfo.kind });
       });
+    },
+    inspectAudio: async (_msg, { targetMsg, mediaInfo }) => {
+      if (Number(mediaInfo?.fileLength || 0) > MAX_INSPECT_AUDIO_BYTES) {
+        throw userError("Voice note or audio is too large to listen to (max 5 MB).");
+      }
+      if (Number(mediaInfo?.seconds || 0) > MAX_INSPECT_AUDIO_SECONDS) {
+        throw userError("Voice note or audio is too long to listen to (max 3 minutes).");
+      }
+      return withJobSlot(() =>
+        withJobDir("ai_audio", async (jobDir, cleanup) => {
+          try {
+            const inputPath = path.join(jobDir, "input.bin");
+            await downloadMediaToFileCapped(
+              targetMsg,
+              inputPath,
+              MAX_INSPECT_AUDIO_BYTES,
+              "Voice note or audio is too large to listen to (max 5 MB).",
+            );
+            return await inspectAudioFile(inputPath, {
+              kind: mediaInfo.kind,
+              workDir: jobDir,
+            });
+          } finally {
+            await cleanup().catch(() => {});
+          }
+        }),
+      );
     },
     inspectUrl: async (_msg, { url }) => withJobSlot(async () => inspectUrlContent(url)),
     guide: async (msg, { topic }) => {

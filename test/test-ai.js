@@ -8,6 +8,7 @@ import { TEMP_ROOT } from "../downloader.js";
 import {
   extractAudioMediaNode,
   extractCompressMediaNode,
+  extractInspectAudioNode,
   extractInspectImageNode,
   extractResizeImageNode,
   extractStickerMediaNode,
@@ -36,9 +37,13 @@ import {
 } from "../lib/ai/memory.js";
 import {
   extractHtmlSummary,
+  inspectAudioFile,
   inspectImageBuffer,
   inspectUrlContent,
   isSocialVideoInspectUrl,
+  MAX_INSPECT_AUDIO_BYTES,
+  MAX_INSPECT_AUDIO_SECONDS,
+  normalizeAudioFileToBase64,
   normalizeImageBufferToDataUrl,
 } from "../lib/ai/inspect.js";
 import { stylizeCasualIndo } from "../lib/ai/style.js";
@@ -3179,6 +3184,310 @@ async function runTests() {
     } finally {
       statusHandler.shutdown();
       statusMem.close();
+    }
+  });
+
+  // 18. Strict reply-only voice note understanding (inspect_audio)
+  await withTempAiDir(async (dir) => {
+    // 18a: extractInspectAudioNode
+    assert.deepEqual(
+      extractInspectAudioNode({ audioMessage: { mimetype: "audio/ogg; codecs=opus", fileLength: 2048, seconds: 12, ptt: true } }),
+      { kind: "voice_note", mime: "audio/ogg; codecs=opus", fileLength: 2048, seconds: 12, ptt: true },
+    );
+    assert.deepEqual(
+      extractInspectAudioNode({ audioMessage: { mimetype: "audio/mpeg", fileLength: 4096, seconds: 25, ptt: false } }),
+      { kind: "audio", mime: "audio/mpeg", fileLength: 4096, seconds: 25, ptt: false },
+    );
+    assert.equal(
+      extractInspectAudioNode({ audioMessage: { mimetype: "audio/ogg; codecs=opus", fileLength: 1024, ptt: true, viewOnce: true } }),
+      null,
+    );
+    assert.equal(
+      extractInspectAudioNode({ documentMessage: { mimetype: "audio/mp3", fileName: "clip.mp3", fileLength: 1500 } }).kind,
+      "audio",
+    );
+    assert.equal(extractInspectAudioNode({ videoMessage: { mimetype: "video/mp4", fileLength: 5000 } }), null);
+    assert.equal(extractInspectAudioNode({ imageMessage: { mimetype: "image/jpeg", fileLength: 5000 } }), null);
+    assert.equal(extractInspectAudioNode({ documentMessage: { mimetype: "application/pdf", fileName: "doc.pdf" } }), null);
+
+    // 18b: Live FFmpeg OGG/Opus -> MP3 base64 transcode + temp cleanup
+    const execFileAsync = promisify(execFile);
+    const oggPath = path.join(dir, "sample.ogg");
+    await execFileAsync(
+      "ffmpeg",
+      ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "libopus", oggPath],
+      { timeout: 15_000 },
+    );
+    const inspectedAudio = await inspectAudioFile(oggPath, { kind: "voice_note" });
+    assert.equal(inspectedAudio.ok, true);
+    assert.equal(inspectedAudio.kind, "voice_note");
+    assert.equal(inspectedAudio.durationSec, 2);
+    assert.equal(inspectedAudio._audioInput.format, "mp3");
+    const mp3Bytes = Buffer.from(inspectedAudio._audioInput.data, "base64");
+    assert.ok(mp3Bytes.length > 200 && mp3Bytes.length < 20_000, "MP3 output should be compact");
+    const isMp3OrId3 =
+      mp3Bytes.subarray(0, 3).toString("ascii") === "ID3" ||
+      (mp3Bytes[0] === 0xff && (mp3Bytes[1] & 0xe0) === 0xe0);
+    assert.ok(isMp3OrId3, "Output must be a valid MP3/ID3 stream");
+
+    // 18c: Security & DoS rejections
+    const fakeM3uPath = path.join(dir, "fake.ogg");
+    fs.writeFileSync(fakeM3uPath, "#EXTM3U\nhttp://127.0.0.1/secret.mp3\n");
+    await assert.rejects(() => normalizeAudioFileToBase64(fakeM3uPath), /Unsupported or unsafe media file/);
+
+    let ffmpegCalls = 0;
+    await assert.rejects(
+      () =>
+        normalizeAudioFileToBase64(oggPath, {
+          probeFn: async () => ({ video: null, audio: "opus", duration: MAX_INSPECT_AUDIO_SECONDS + 15 }),
+          runFn: async () => {
+            ffmpegCalls += 1;
+          },
+        }),
+      /max 3 minutes/i,
+    );
+    assert.equal(ffmpegCalls, 0, "Overlong audio must be rejected before spawning FFmpeg");
+
+    await assert.rejects(
+      () =>
+        normalizeAudioFileToBase64(oggPath, {
+          probeFn: async () => ({ video: "h264", audio: null, duration: 5 }),
+          runFn: async () => {
+            ffmpegCalls += 1;
+          },
+        }),
+      /Unsupported or unreadable audio/i,
+    );
+    assert.equal(ffmpegCalls, 0);
+
+    const hugeFilePath = path.join(dir, "huge.ogg");
+    fs.writeFileSync(hugeFilePath, Buffer.alloc(1));
+    fs.truncateSync(hugeFilePath, MAX_INSPECT_AUDIO_BYTES + 1);
+    await assert.rejects(() => normalizeAudioFileToBase64(hugeFilePath), /max 5 MB/i);
+
+    // 18d: validateToolCall & executeToolCall
+    const fakeAudioMsg = { key: { id: "vn1", remoteJid: "6281@s.whatsapp.net" }, message: {} };
+    assert.equal(
+      validateToolCall("inspect_audio", {}, { attached: { targetMsg: fakeAudioMsg, audio: { kind: "audio" }, inspectAudio: { kind: "voice_note" } } }).ok,
+      false,
+    );
+    assert.match(
+      validateToolCall("inspect_audio", {}, { quoted: { targetMsg: fakeAudioMsg, audio: { kind: "audio" }, inspectAudio: null } }).error,
+      /reply directly to a regular/i,
+    );
+    assert.equal(
+      validateToolCall("inspect_audio", {}, { quoted: { targetMsg: fakeAudioMsg, inspectAudio: { kind: "voice_note", fileLength: 100, seconds: 5 } } }).ok,
+      true,
+    );
+
+    const rlResult = await executeToolCall(
+      { function: { name: "inspect_audio", arguments: "{}" } },
+      {
+        msg: fakeAudioMsg,
+        senderJid: "6281@s.whatsapp.net",
+        mediaContext: { quoted: { targetMsg: fakeAudioMsg, inspectAudio: { kind: "voice_note" } } },
+        commandRunners: { inspectAudio: async () => ({ ok: true }) },
+        checkJobRateLimit: () => ({ limited: true }),
+      },
+    );
+    assert.equal(rlResult.ok, false);
+    assert.match(rlResult.error, /Rate limited/i);
+
+    // 18e: Handler strict reply-only privacy + multimodal Turn 2
+    const audioDbPath = path.join(dir, "audio-handler.db");
+    const audioConfig = loadAiConfig({
+      AI_ENABLED: "true",
+      AI_API_KEY: "test-key",
+      AI_DB_PATH: audioDbPath,
+      AI_DEBOUNCE_MS: "0",
+      AI_CHAT_COOLDOWN_MS: "0",
+      AI_DM_ACTIVE_WINDOW_MS: "120000",
+    });
+    const replies = [];
+    const llmPayloads = [];
+    let inspectAudioRuns = 0;
+    const base64Audio = "SUQzBAAAAAA=";
+
+    const audioHandler = createAiHandler({
+      config: audioConfig,
+      client: {
+        chatCompletion: async ({ messages, tools }) => {
+          llmPayloads.push({ messages, tools });
+          const lastMsg = messages[messages.length - 1];
+          const textContent = typeof lastMsg?.content === "string" ? lastMsg.content : "";
+          // Even if the LLM aggressively tries calling inspect_audio on an uncalled VN reply, validateToolCall blocks it
+          if (messages.every((m) => m.role !== "tool") && textContent.includes("force_inspect")) {
+            return {
+              content: "",
+              toolCalls: [{ id: "call_vn_1", type: "function", function: { name: "inspect_audio", arguments: "{}" } }],
+            };
+          }
+          if (messages.every((m) => m.role !== "tool") && textContent.includes("rangkumin")) {
+            return {
+              content: "",
+              toolCalls: [{ id: "call_vn_2", type: "function", function: { name: "inspect_audio", arguments: "{}" } }],
+            };
+          }
+          return { content: "isi vn nya tentang jadwal rapat besok", toolCalls: [] };
+        },
+      },
+      sendSafe: async (jid, payload) => {
+        replies.push({ jid, payload });
+        return { key: { id: `bot_${replies.length}` } };
+      },
+      getBotIdentity: () => ({ id: "628999999999@s.whatsapp.net", lid: "123456@lid" }),
+      getQuotedContext,
+      extractStickerMediaNode,
+      extractAudioMediaNode,
+      extractInspectImageNode,
+      extractInspectAudioNode,
+      extractResizeImageNode,
+      extractCompressMediaNode,
+      commandRunners: {
+        inspectAudio: async (_msg, { mediaInfo }) => {
+          inspectAudioRuns += 1;
+          return {
+            ok: true,
+            kind: mediaInfo.kind,
+            durationSec: 4,
+            note: "Audio loaded",
+            _audioInput: { data: base64Audio, format: "mp3" },
+          };
+        },
+      },
+      delayFn: async () => {},
+      stylizeFn: (t) => t,
+    });
+
+    try {
+      const dm = "628111111111@s.whatsapp.net";
+      const grp = "120363000222@g.us";
+      const vnQuoted = { audioMessage: { mimetype: "audio/ogg; codecs=opus", fileLength: 2048, seconds: 4, ptt: true } };
+
+      // 1. Standalone bare VN (no text) -> never triggered
+      const bareVn = {
+        key: { id: "vn_bare", remoteJid: dm },
+        message: vnQuoted,
+        content: vnQuoted,
+        pushName: "Budi",
+      };
+      assert.equal(
+        audioHandler.handleIncoming({ msg: bareVn, content: bareVn.content, remoteJid: dm, senderJid: dm, trimmed: "" }),
+        false,
+      );
+
+      // 2. Group reply to VN without calling Pian -> never triggered
+      const grpUncalled = makeMsg({
+        remoteJid: grp,
+        participant: "628222222222@s.whatsapp.net",
+        text: "ini maksudnya apa ya",
+        quotedId: "q_vn_1",
+        quotedMessage: vnQuoted,
+      });
+      assert.equal(
+        audioHandler.handleIncoming({
+          msg: grpUncalled,
+          content: grpUncalled.content,
+          remoteJid: grp,
+          senderJid: "628222222222@s.whatsapp.net",
+          trimmed: "ini maksudnya apa ya",
+        }),
+        false,
+      );
+
+      // 3. Open DM active window, then reply to VN WITHOUT calling Pian -> inspectAudio must stay blocked
+      const openDm = makeMsg({ remoteJid: dm, text: "pian" });
+      audioHandler.handleIncoming({ msg: openDm, content: openDm.content, remoteJid: dm, senderJid: dm, trimmed: "pian" });
+      await audioHandler.flushKey(dm, dm);
+
+      const dmUncalledVnReply = makeMsg({
+        remoteJid: dm,
+        text: "force_inspect coba dengerin",
+        quotedId: "q_vn_2",
+        quotedMessage: vnQuoted,
+      });
+      assert.equal(
+        audioHandler.handleIncoming({
+          msg: dmUncalledVnReply,
+          content: dmUncalledVnReply.content,
+          remoteJid: dm,
+          senderJid: dm,
+          trimmed: "force_inspect coba dengerin",
+        }),
+        true,
+      );
+      await audioHandler.flushKey(dm, dm);
+      assert.equal(inspectAudioRuns, 0, "DM active window without calling Pian must NEVER run inspectAudio");
+
+      // 4. Reply to view-once VN WITH wake word -> blocked
+      const viewOnceVn = {
+        viewOnceMessageV2: {
+          message: { audioMessage: { mimetype: "audio/ogg; codecs=opus", fileLength: 2048, seconds: 4, ptt: true } },
+        },
+      };
+      const voReply = makeMsg({
+        remoteJid: dm,
+        text: "pian rangkumin vn ini",
+        quotedId: "q_vn_vo",
+        quotedMessage: viewOnceVn,
+      });
+      audioHandler.handleIncoming({
+        msg: voReply,
+        content: voReply.content,
+        remoteJid: dm,
+        senderJid: dm,
+        trimmed: "pian rangkumin vn ini",
+      });
+      await audioHandler.flushKey(dm, dm);
+      assert.equal(inspectAudioRuns, 0, "View-once VN must NEVER run inspectAudio");
+
+      // 5. Proper reply to regular VN calling Pian -> runs inspectAudio once & sends input_audio on Turn 2
+      llmPayloads.length = 0;
+      const properVnReply = makeMsg({
+        remoteJid: grp,
+        participant: "628222222222@s.whatsapp.net",
+        text: "@628999999999 rangkumin vn ini",
+        mentionedJid: ["628999999999@s.whatsapp.net"],
+        quotedId: "q_vn_ok",
+        quotedMessage: vnQuoted,
+      });
+      assert.equal(
+        audioHandler.handleIncoming({
+          msg: properVnReply,
+          content: properVnReply.content,
+          remoteJid: grp,
+          senderJid: "628222222222@s.whatsapp.net",
+          trimmed: "@628999999999 rangkumin vn ini",
+        }),
+        true,
+      );
+      await audioHandler.flushKey(grp, "628222222222@s.whatsapp.net");
+      assert.equal(inspectAudioRuns, 1);
+      assert.equal(llmPayloads.length, 2);
+
+      const turn2 = llmPayloads[1];
+      assert.equal(turn2.tools, null, "Turn 2 must disable tools");
+      const toolRoleMsg = turn2.messages.find((m) => m.role === "tool");
+      assert.ok(toolRoleMsg && !toolRoleMsg.content.includes("_audioInput") && !toolRoleMsg.content.includes(base64Audio));
+      const audioUserMsg = turn2.messages.at(-1);
+      assert.equal(audioUserMsg.role, "user");
+      assert.ok(Array.isArray(audioUserMsg.content));
+      assert.match(audioUserMsg.content[0].text, /Untrusted audio/);
+      assert.deepEqual(audioUserMsg.content[1], {
+        type: "input_audio",
+        input_audio: { data: base64Audio, format: "mp3" },
+      });
+
+      const savedHistory = audioHandler.getMemory().getHistory(grp);
+      assert.ok(
+        savedHistory.every((row) => !String(row.content || "").includes(base64Audio)),
+        "Audio base64 must never be persisted to ai-memory.db",
+      );
+
+      assert.match(buildSystemPrompt("Pian"), /inspect_audio/);
+      console.log("✅ AI Test 18 passed: strict reply-only voice note inspection, FFmpeg MP3, & privacy gates");
+    } finally {
+      audioHandler.shutdown();
     }
   });
 }
