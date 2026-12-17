@@ -233,7 +233,7 @@ async function runTests() {
       marginX: 40,
     });
     assert.ok(layout.words.length === 7);
-    assert.ok(layout.fontSize >= 22);
+    assert.ok(layout.fontSize >= 48);
 
     // Verify per-line justification & single-word left alignment
     const byLine = new Map();
@@ -253,8 +253,15 @@ async function runTests() {
     // Manual line break & long unbroken word hard-split
     const manualLayout = layoutTextSticker("shibal\nanyyeong", metrics, { canvasW: 512, canvasH: 512, marginX: 40 });
     assert.equal(manualLayout.lines.length, 2);
+    const smashLayout = layoutTextSticker("Dhshsjnxskksosjjxjsjksjajaknanababbsbsjjsjs", metrics, { canvasW: 512, canvasH: 512, marginX: 40 });
+    assert.ok(smashLayout.lines.length >= 2);
+    assert.ok(smashLayout.fontSize >= 48);
+    for (const w of smashLayout.words) {
+      assert.ok(w.width <= smashLayout.innerW + 1);
+    }
     const longWordLayout = layoutTextSticker("a".repeat(80), metrics, { canvasW: 512, canvasH: 512, marginX: 40 });
     assert.ok(longWordLayout.lines.length >= 2);
+    assert.ok(longWordLayout.fontSize >= 40);
     for (const w of longWordLayout.words) {
       assert.ok(w.width <= longWordLayout.innerW + 1);
     }
