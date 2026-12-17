@@ -51,6 +51,7 @@ const MAX_COOLDOWN_ENTRIES = 500;
 const RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 60_000;
 const HELP_COOLDOWN_MS = 10_000;
+const HELP_DETAIL_COOLDOWN_MS = 3_000;
 const MAX_SENT_IDS = 200;
 const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cst", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc", ".crs", ".ccomp"]);
 
@@ -115,6 +116,11 @@ export function createBoundedTtlMap({ maxSize, ttlMs, onExpire } = {}) {
 const helpCooldowns = createBoundedTtlMap({
   maxSize: MAX_COOLDOWN_ENTRIES,
   ttlMs: HELP_COOLDOWN_MS,
+});
+
+const helpDetailCooldowns = createBoundedTtlMap({
+  maxSize: MAX_COOLDOWN_ENTRIES,
+  ttlMs: HELP_DETAIL_COOLDOWN_MS,
 });
 
 const jobCooldowns = createBoundedTtlMap({
@@ -1007,21 +1013,35 @@ async function startSock() {
       if (resizeCmd.handlePending({ msg, remoteJid, senderJid, menuKey, trimmed, choice })) continue;
       if (compressCmd.handlePending({ msg, remoteJid, senderJid, menuKey, trimmed, choice })) continue;
 
-      if (choice === ".chelp") {
-        const now = Date.now();
-        const existingHelp = helpCooldowns.get(remoteJid);
-        if (existingHelp && now - existingHelp.at < HELP_COOLDOWN_MS) continue;
-        helpCooldowns.set(remoteJid, { at: now });
-
-        console.log(`[.chelp] Sending help to ${remoteJid}`);
-        sendSafe(remoteJid, { text: HELP_TEXT }, { quoted: msg }).catch((e) =>
-          console.error(".chelp handler error:", e),
-        );
-        continue;
-      }
-
       const tokens = trimmed.split(/\s+/);
       const cmd = tokens[0]?.toLowerCase();
+
+      if (cmd === ".chelp") {
+        const rawTopic = trimmed.slice(cmd.length).trim();
+        const res = lookupCommandGuide(rawTopic);
+        const now = Date.now();
+
+        if (res.kind === "all") {
+          const existingHelp = helpCooldowns.get(remoteJid);
+          if (existingHelp && now - existingHelp.at < HELP_COOLDOWN_MS) continue;
+          helpCooldowns.set(remoteJid, { at: now });
+
+          console.log(`[.chelp] Sending help to ${remoteJid}`);
+          sendSafe(remoteJid, { text: res.helpText }, { quoted: msg }).catch((e) =>
+            console.error(".chelp handler error:", e),
+          );
+        } else {
+          const existingDetail = helpDetailCooldowns.get(senderJid);
+          if (existingDetail && now - existingDetail.at < HELP_DETAIL_COOLDOWN_MS) continue;
+          helpDetailCooldowns.set(senderJid, { at: now });
+
+          console.log(`[.chelp] Sending detail (${res.kind}: ${rawTopic.slice(0, 40)}) to ${remoteJid}`);
+          sendSafe(remoteJid, { text: res.text }, { quoted: msg }).catch((e) =>
+            console.error(".chelp handler error:", e),
+          );
+        }
+        continue;
+      }
 
       if (HEAVY_COMMANDS.has(cmd)) {
         const { limited, shouldWarn } = checkJobRateLimit(senderJid);

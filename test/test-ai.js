@@ -2140,15 +2140,26 @@ async function runTests() {
     assert.equal(lookupCommandGuide("all").kind, "all");
     assert.equal(lookupCommandGuide("").helpText, HELP_TEXT);
     assert.equal(lookupCommandGuide("fitur").kind, "all");
+    assert.match(HELP_TEXT, /\.chelp csc/);
+
+    const cscGuide = lookupCommandGuide("csc");
+    assert.equal(cscGuide.kind, "single");
+    assert.match(cscGuide.text, /\*Options\*/);
+    assert.match(cscGuide.text, /\*Limits\*/);
+    assert.match(cscGuide.text, /\*Examples\*/);
 
     const cscsGuide = lookupCommandGuide(".cscs");
     assert.equal(cscsGuide.kind, "single");
     assert.match(cscsGuide.text, /\.cscs/);
 
-    const cpdfGuide = lookupCommandGuide("cpdf");
+    const cpdfGuide = lookupCommandGuide(".cpdf");
     assert.equal(cpdfGuide.kind, "single");
     assert.match(cpdfGuide.text, /100 pages/);
+    assert.match(cpdfGuide.text, /\*Options\*/);
 
+    assert.equal(lookupCommandGuide("c").entries[0].id, "c");
+    assert.equal(lookupCommandGuide(".c").entries[0].id, "c");
+    assert.equal(lookupCommandGuide("cs").entries[0].id, "cs");
     assert.equal(lookupCommandGuide("cc").entries[0].id, "cclip");
     assert.match(lookupCommandGuide("crs").text, /5-99%/);
     assert.match(lookupCommandGuide("ccomp").text, /\.ccomp/);
@@ -2160,18 +2171,30 @@ async function runTests() {
     assert.equal(stickerCat.kind, "category");
     assert.ok(stickerCat.entries.some((e) => e.id === "csc"));
     assert.ok(stickerCat.entries.some((e) => e.id === "cscs"));
+    assert.match(stickerCat.text, /\.chelp /);
 
     const pdfCat = lookupCommandGuide("pdf");
     assert.equal(pdfCat.kind, "category");
     assert.ok(pdfCat.entries.some((e) => e.id === "cpdf"));
     assert.ok(pdfCat.entries.some((e) => e.id === "cpng"));
 
+    assert.equal(lookupCommandGuide("ctext").kind, "not_found");
+    assert.equal(lookupCommandGuide("comprs").kind, "not_found");
+    assert.equal(lookupCommandGuide("xy").kind, "not_found");
     assert.equal(lookupCommandGuide("nonexistent_xyz").kind, "not_found");
 
     // No owner-only admin commands or em dashes (U+2014) in public guide text
     assert.doesNotMatch(HELP_TEXT, /\/pian allow|\/pian fact|\u2014/);
     for (const entry of COMMAND_GUIDES) {
-      const combined = `${entry.syntax}\n${entry.summary}\n${entry.example}`;
+      const combined = [
+        entry.title,
+        entry.syntax,
+        entry.summary,
+        ...(entry.options || []),
+        entry.limits || "",
+        ...(entry.examples || []),
+        lookupCommandGuide(entry.aliases[0]).text,
+      ].join("\n");
       assert.doesNotMatch(combined, /\/pian allow|\/pian fact|\u2014/);
     }
 
