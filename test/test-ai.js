@@ -12,6 +12,8 @@ import {
   extractResizeImageNode,
   extractStickerMediaNode,
   getQuotedContext,
+  withJobSlot,
+  withPdfBuildSlot,
 } from "../index.js";
 import { buildSystemPrompt, createAiClient, redactApiKey, splitBubbles } from "../lib/ai/client.js";
 import { loadAiConfig } from "../lib/ai/config.js";
@@ -3023,6 +3025,150 @@ async function runTests() {
       releaseFirst?.();
       lockHandler?.shutdown();
       lockMem.close();
+    }
+  });
+
+  // 17. Owner-only /pian status, semaphore stats, & memory.getStats
+  await withTempAiDir(async (dir) => {
+    assert.deepEqual(withJobSlot.getStats(), { active: 0, max: 2, queued: 0, maxQueued: 10 });
+    assert.deepEqual(withPdfBuildSlot.getStats(), { active: 0, max: 1, queued: 0, maxQueued: 5 });
+
+    const hold = deferred();
+    const slotPromise = withJobSlot(async () => {
+      assert.equal(withJobSlot.getStats().active, 1);
+      await hold.promise;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(withJobSlot.getStats().active, 1);
+    hold.resolve();
+    await slotPromise;
+    assert.equal(withJobSlot.getStats().active, 0);
+
+    const statusDbPath = path.join(dir, "status.db");
+    const statusMem = createAiMemory({ dbPath: statusDbPath, pruneIntervalMs: 0 });
+    const ownerJid = "6289990000@s.whatsapp.net";
+    const strangerJid = "6281110000@s.whatsapp.net";
+    const grpJid = "120363000222@g.us";
+    const fixedDay = "2026-12-17";
+    const fixedNow = Date.parse("2026-12-17T12:00:00Z");
+
+    statusMem.appendMessage({ chatId: grpJid, senderId: ownerJid, senderName: "Owner", role: "user", content: "hi" });
+    statusMem.appendMessage({ chatId: grpJid, senderId: "bot", senderName: "Pian", role: "assistant", content: "halo" });
+    statusMem.addFact("global", "Global fact 1", "owner");
+    statusMem.addFact(grpJid, "Chat fact 1", "owner");
+    statusMem.addAllowed("group", "120363000222", ownerJid);
+    statusMem.consumeDailyQuota("6289990000", 40, fixedDay);
+    statusMem.consumeDailyQuota("6289990000", 40, fixedDay);
+    statusMem.consumeDailyQuota("6281110000", 40, fixedDay);
+
+    assert.deepEqual(statusMem.getStats(fixedDay), {
+      todayTurns: 3,
+      todayUsers: 2,
+      totalMessages: 2,
+      totalFacts: 2,
+      globalFacts: 1,
+    });
+
+    const replies = [];
+    let runtimeCalls = 0;
+    const statusHandler = createAiHandler({
+      config: loadAiConfig({
+        AI_ENABLED: "true",
+        AI_API_KEY: "super-secret-api-key",
+        AI_DB_PATH: statusDbPath,
+        AI_MODEL: "gemini-3.5-flash-lite",
+        AI_OWNER_JIDS: ownerJid,
+      }),
+      memory: statusMem,
+      client: { chatCompletion: async () => ({ content: "ok", toolCalls: [] }) },
+      sendSafe: async (jid, payload) => {
+        replies.push({ jid, text: payload.text });
+        return { key: { id: `st_${replies.length}` } };
+      },
+      getRuntimeStatus: async () => {
+        runtimeCalls += 1;
+        return {
+          uptimeSec: 2 * 86400 + 4 * 3600 + 15 * 60 + 9,
+          rssBytes: 142 * 1024 * 1024,
+          heapUsedBytes: 58 * 1024 * 1024,
+          jobs: { active: 1, max: 2, queued: 3, maxQueued: 10 },
+          pdfBuilds: { active: 0, max: 1, queued: 0, maxQueued: 5 },
+          nodeVersion: "v24.18.0",
+          ytDlpVersion: "2026.12.01",
+        };
+      },
+      nowFn: () => fixedNow,
+      getQuotedContext,
+      extractStickerMediaNode,
+      extractAudioMediaNode,
+      extractInspectImageNode,
+      extractResizeImageNode,
+      extractCompressMediaNode,
+    });
+
+    try {
+      // Non-owner cannot run /pian status and must not trigger getRuntimeStatus
+      await statusHandler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpJid, participant: strangerJid }),
+        remoteJid: grpJid,
+        senderJid: strangerJid,
+        args: ["status"],
+      });
+      assert.equal(replies.at(-1).text, "Only the bot owner can view bot status.");
+      assert.equal(runtimeCalls, 0);
+
+      // Non-owner /pian help still hides status
+      await statusHandler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpJid, participant: strangerJid }),
+        remoteJid: grpJid,
+        senderJid: strangerJid,
+        args: [],
+      });
+      assert.doesNotMatch(replies.at(-1).text, /\bstatus\b/i);
+
+      // Owner /pian status returns formatted card without leaking secrets/paths
+      await statusHandler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpJid, participant: ownerJid }),
+        remoteJid: grpJid,
+        senderJid: ownerJid,
+        args: ["status"],
+      });
+      assert.equal(runtimeCalls, 1);
+      const card = replies.at(-1).text;
+      assert.match(card, /\*Citamo Bot Status\*/);
+      assert.match(card, /Uptime: 2d 4h 15m/);
+      assert.match(card, /RAM: 142 MB RSS \| 58 MB heap/);
+      assert.match(card, /Jobs: 1\/2 active \(3 queued\) \| PDF: 0\/1 \(0 queued\) \| AI: 0 active/);
+      assert.match(card, /AI today \(UTC\): 3 turns across 2 users \(limit 40\/user\)/);
+      assert.match(card, /Model: gemini-3\.5-flash-lite/);
+      assert.match(card, /Memory: 2 msgs \| 2 facts \(1 global\)/);
+      assert.match(card, /Allowlist: DMs open \| Groups restricted \(1\)/);
+      assert.match(card, /Runtime: Node v24\.18\.0 \| yt-dlp 2026\.12\.01/);
+      assert.ok(!card.includes("super-secret-api-key"));
+      assert.ok(!card.includes(statusDbPath));
+
+      // Owner /pian list still returns allowlist
+      await statusHandler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpJid, participant: ownerJid }),
+        remoteJid: grpJid,
+        senderJid: ownerJid,
+        args: ["list"],
+      });
+      assert.match(replies.at(-1).text, /\*Pian allowlist\*/);
+
+      // Owner /pian help includes status
+      await statusHandler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpJid, participant: ownerJid }),
+        remoteJid: grpJid,
+        senderJid: ownerJid,
+        args: [],
+      });
+      assert.match(replies.at(-1).text, /\/pian status/);
+
+      console.log("✅ AI Test 17 passed: owner-only /pian status, semaphore stats, & memory.getStats");
+    } finally {
+      statusHandler.shutdown();
+      statusMem.close();
     }
   });
 }

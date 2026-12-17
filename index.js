@@ -21,6 +21,7 @@ import qrcode from "qrcode-terminal";
 import {
   killActiveChildren,
   redactUrlCredentials,
+  run,
   TEMP_ROOT,
   userError,
 } from "./downloader.js";
@@ -172,7 +173,7 @@ async function replyError(msg, err, { logLabel, prefix, fallback }) {
 function createSemaphore(maxConcurrent, maxQueued) {
   let active = 0;
   const queue = [];
-  return async (fn) => {
+  const runWithSlot = async (fn) => {
     if (active >= maxConcurrent) {
       if (queue.length >= maxQueued) {
         throw userError("Bot is busy. Try again in a moment.");
@@ -192,6 +193,13 @@ function createSemaphore(maxConcurrent, maxQueued) {
       }
     }
   };
+  runWithSlot.getStats = () => ({
+    active,
+    max: maxConcurrent,
+    queued: queue.length,
+    maxQueued,
+  });
+  return runWithSlot;
 }
 
 export const withJobSlot = createSemaphore(MAX_CONCURRENT_JOBS, MAX_QUEUED_JOBS);
@@ -833,6 +841,39 @@ async function isGroupAdmin(chatId, senderJid, participantAlt = "") {
   return admins.has(senderNorm) || Boolean(altNorm && admins.has(altNorm));
 }
 
+const YTDLP_VERSION_TTL_MS = 10 * 60_000;
+let cachedYtDlpVersion = { value: null, at: 0 };
+
+async function getCachedYtDlpVersion() {
+  const now = Date.now();
+  if (cachedYtDlpVersion.value && now - cachedYtDlpVersion.at < YTDLP_VERSION_TTL_MS) {
+    return cachedYtDlpVersion.value;
+  }
+  try {
+    const out = await run("yt-dlp", ["--version"], 5_000);
+    const line = String(out || "").split(/\r?\n/)[0].trim();
+    const safe = /^[\w.\-+]{1,40}$/.test(line) ? line : "unavailable";
+    cachedYtDlpVersion = { value: safe, at: now };
+    return safe;
+  } catch {
+    return "unavailable";
+  }
+}
+
+async function getRuntimeStatus() {
+  const mem = process.memoryUsage();
+  const ytDlpVersion = await getCachedYtDlpVersion();
+  return {
+    uptimeSec: process.uptime(),
+    rssBytes: mem.rss,
+    heapUsedBytes: mem.heapUsed,
+    jobs: withJobSlot.getStats(),
+    pdfBuilds: withPdfBuildSlot.getStats(),
+    nodeVersion: process.version,
+    ytDlpVersion,
+  };
+}
+
 const aiConfig = loadAiConfig();
 const aiHandler = createAiHandler({
   config: aiConfig,
@@ -843,6 +884,7 @@ const aiHandler = createAiHandler({
   getBotIdentity,
   isGroupAdmin,
   checkJobRateLimit,
+  getRuntimeStatus,
   getQuotedContext,
   extractStickerMediaNode,
   extractAudioMediaNode,
