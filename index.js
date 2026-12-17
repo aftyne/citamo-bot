@@ -38,6 +38,7 @@ import { createStickerHandlers } from "./lib/commands/sticker.js";
 import { createAiClient } from "./lib/ai/client.js";
 import { loadAiConfig, normalizeJidId } from "./lib/ai/config.js";
 import { createAiHandler } from "./lib/ai/handler.js";
+import { inspectImageBuffer, inspectUrlContent, MAX_INSPECT_IMAGE_BYTES } from "./lib/ai/inspect.js";
 import { HELP_TEXT, lookupCommandGuide } from "./lib/command-guide.js";
 
 installSoundStickerProtoPatch(proto);
@@ -520,6 +521,47 @@ export function extractStickerMediaNode(unwrapped) {
   return null;
 }
 
+export function extractInspectImageNode(unwrapped) {
+  if (!unwrapped) return null;
+  if (unwrapped.imageMessage) {
+    return {
+      kind: "image",
+      mime: unwrapped.imageMessage.mimetype || "image/jpeg",
+      fileLength: Number(unwrapped.imageMessage.fileLength || 0),
+    };
+  }
+  if (unwrapped.stickerMessage) {
+    return {
+      kind: "sticker",
+      mime: unwrapped.stickerMessage.mimetype || "image/webp",
+      fileLength: Number(unwrapped.stickerMessage.fileLength || 0),
+    };
+  }
+  if (unwrapped.videoMessage?.gifPlayback) {
+    return {
+      kind: "gif",
+      mime: unwrapped.videoMessage.mimetype || "video/mp4",
+      fileLength: Number(unwrapped.videoMessage.fileLength || 0),
+    };
+  }
+  if (unwrapped.documentMessage) {
+    const doc = unwrapped.documentMessage;
+    const rawMime = (doc.mimetype || "").split(";")[0].trim().toLowerCase();
+    const fileName = doc.fileName || "";
+    const extMatch = fileName.match(/\.(png|webp|gif|jpe?g)$/i);
+    const extMime = extMatch ? STICKER_DOC_EXT_MIME_MAP[extMatch[1].toLowerCase()] : null;
+    const allowedMime = STICKER_DOC_MIME_MAP[rawMime] || extMime;
+    if (allowedMime) {
+      return {
+        kind: allowedMime === "image/gif" ? "gif" : "image",
+        mime: allowedMime,
+        fileLength: Number(doc.fileLength || 0),
+      };
+    }
+  }
+  return null;
+}
+
 function extractPdfDocumentNode(unwrapped) {
   const doc = unwrapped?.documentMessage;
   if (!doc) return null;
@@ -804,6 +846,7 @@ const aiHandler = createAiHandler({
   getQuotedContext,
   extractStickerMediaNode,
   extractAudioMediaNode,
+  extractInspectImageNode,
   extractResizeImageNode,
   extractCompressMediaNode,
   commandRunners: {
@@ -814,6 +857,12 @@ const aiHandler = createAiHandler({
     textSticker: stickerCmd.runToolTextSticker,
     resize: resizeCmd.runToolResize,
     compress: compressCmd.runToolCompress,
+    inspectImage: async (_msg, { targetMsg, mediaInfo }) =>
+      withJobSlot(async () => {
+        const buf = await downloadMediaCapped(targetMsg, MAX_INSPECT_IMAGE_BYTES);
+        return inspectImageBuffer(buf, { mime: mediaInfo.mime, kind: mediaInfo.kind });
+      }),
+    inspectUrl: async (_msg, { url }) => withJobSlot(async () => inspectUrlContent(url)),
     guide: async (msg, { topic }) => {
       const res = lookupCommandGuide(topic);
       if (res.kind === "all") {

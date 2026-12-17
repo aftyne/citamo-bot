@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import { TEMP_ROOT } from "../downloader.js";
 import {
   extractAudioMediaNode,
   extractCompressMediaNode,
+  extractInspectImageNode,
   extractResizeImageNode,
   extractStickerMediaNode,
   getQuotedContext,
@@ -29,6 +32,13 @@ import {
   MAX_FACT_LENGTH,
   MAX_FACTS_PER_SCOPE,
 } from "../lib/ai/memory.js";
+import {
+  extractHtmlSummary,
+  inspectImageBuffer,
+  inspectUrlContent,
+  isSocialVideoInspectUrl,
+  normalizeImageBufferToDataUrl,
+} from "../lib/ai/inspect.js";
 import { stylizeCasualIndo } from "../lib/ai/style.js";
 import { executeToolCall, validateToolCall } from "../lib/ai/tools.js";
 import { COMMAND_GUIDES, HELP_TEXT, lookupCommandGuide } from "../lib/command-guide.js";
@@ -2367,6 +2377,280 @@ async function runTests() {
       console.log("✅ AI Test 14 passed: owner-only global reset (/pian reset all|global)");
     } finally {
       handler.shutdown();
+    }
+  });
+
+  // 15. Image & URL inspection tools (extractInspectImageNode, HTML parser, FFmpeg/WebP vision, SSRF, & multimodal turn2)
+  await withTempAiDir(async (dir) => {
+    // 15a: extractInspectImageNode
+    assert.equal(extractInspectImageNode({ imageMessage: { mimetype: "image/jpeg", fileLength: 100 } }).kind, "image");
+    assert.equal(extractInspectImageNode({ stickerMessage: { mimetype: "image/webp", fileLength: 200 } }).kind, "sticker");
+    assert.equal(extractInspectImageNode({ videoMessage: { gifPlayback: true, mimetype: "video/mp4" } }).kind, "gif");
+    assert.equal(extractInspectImageNode({ documentMessage: { mimetype: "image/png", fileName: "shot.png" } }).kind, "image");
+    assert.equal(extractInspectImageNode({ videoMessage: { gifPlayback: false, mimetype: "video/mp4" } }), null);
+    assert.equal(extractInspectImageNode({ documentMessage: { mimetype: "application/pdf", fileName: "doc.pdf" } }), null);
+
+    // 15b: extractHtmlSummary
+    const html = `
+      <html>
+        <head>
+          <title>Hello &amp; Welcome</title>
+          <meta property="og:description" content="Short &quot;OG&quot; desc">
+          <style>.hidden{display:none}</style>
+        </head>
+        <body>
+          <!-- secret comment -->
+          <script>alert("xss")</script>
+          <h1>Heading One</h1>
+          <p>First&nbsp;paragraph with &#39;quotes&#39;.</p>
+          <div>Second block</div>
+        </body>
+      </html>
+    `;
+    const summary = extractHtmlSummary(html, { maxChars: 60 });
+    assert.equal(summary.title, "Hello & Welcome");
+    assert.equal(summary.description, 'Short "OG" desc');
+    assert.ok(!summary.excerpt.includes("alert"));
+    assert.ok(!summary.excerpt.includes("display:none"));
+    assert.ok(!summary.excerpt.includes("secret comment"));
+    assert.ok(summary.excerpt.length <= 60);
+    assert.match(summary.excerpt, /Heading One/);
+
+    // 15c: isSocialVideoInspectUrl (social yes, pinterest no)
+    assert.equal(isSocialVideoInspectUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), true);
+    assert.equal(isSocialVideoInspectUrl("https://vt.tiktok.com/ZSYabc123/"), true);
+    assert.equal(isSocialVideoInspectUrl("https://x.com/user/status/123"), true);
+    assert.equal(isSocialVideoInspectUrl("https://www.pinterest.com/pin/123456/"), false);
+    assert.equal(isSocialVideoInspectUrl("https://example.com/article"), false);
+
+    // 15d: normalizeImageBufferToDataUrl (live FFmpeg + playlist header rejection)
+    const execFileAsync = promisify(execFile);
+    let hasFfmpeg = false;
+    try {
+      await execFileAsync("ffmpeg", ["-version"]);
+      hasFfmpeg = true;
+    } catch {
+      hasFfmpeg = false;
+    }
+    if (hasFfmpeg) {
+      const srcPng = path.join(dir, "alpha_black.png");
+      const srcWebp = path.join(dir, "static_sticker.webp");
+      await execFileAsync("ffmpeg", [
+        "-y", "-f", "lavfi", "-i", "color=c=black@0.0:s=64x64,format=rgba,drawbox=x=16:y=16:w=32:h=32:color=black@1:t=fill",
+        "-frames:v", "1", srcPng,
+      ]);
+      await execFileAsync("ffmpeg", [
+        "-y", "-i", srcPng, "-c:v", "libwebp", srcWebp,
+      ]);
+      const pngDataUrl = await normalizeImageBufferToDataUrl(fs.readFileSync(srcPng), { mime: "image/png" });
+      assert.match(pngDataUrl, /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/);
+      const webpDataUrl = await normalizeImageBufferToDataUrl(fs.readFileSync(srcWebp), { mime: "image/webp" });
+      assert.match(webpDataUrl, /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/);
+
+      await assert.rejects(
+        () => normalizeImageBufferToDataUrl(Buffer.from("#EXTM3U\n#EXTINF:10,\nhttp://127.0.0.1/x"), { mime: "image/png" }),
+        /Unsupported or unsafe media file/,
+      );
+    }
+
+    // 15e: inspectUrlContent (webpage, image URL, social metadata + thumbnail, NSFW block, SSRF block)
+    const fakeWebRes = new Response("<html><title>News</title><body><p>Breaking story here</p></body></html>", {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+    const webRes = await inspectUrlContent("https://example.com/news", {
+      assertSafePublicUrlFn: async () => {},
+      fetchWithSafeRedirectsFn: async () => ({ res: fakeWebRes, currentUrl: "https://example.com/news" }),
+    });
+    assert.equal(webRes.ok, true);
+    assert.equal(webRes.kind, "webpage");
+    assert.equal(webRes.title, "News");
+    assert.match(webRes.excerpt, /Breaking story here/);
+
+    const fakeImgRes = new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0]), {
+      status: 200,
+      headers: { "content-type": "image/jpeg" },
+    });
+    const imgUrlRes = await inspectUrlContent("https://example.com/pic.jpg", {
+      assertSafePublicUrlFn: async () => {},
+      fetchWithSafeRedirectsFn: async () => ({ res: fakeImgRes, currentUrl: "https://example.com/pic.jpg" }),
+      normalizeImageFn: async () => "data:image/jpeg;base64,QUJD",
+    });
+    assert.equal(imgUrlRes.ok, true);
+    assert.equal(imgUrlRes.kind, "image");
+    assert.equal(imgUrlRes._visionImage.dataUrl, "data:image/jpeg;base64,QUJD");
+
+    const socialRes = await inspectUrlContent("https://youtu.be/dQw4w9WgXcQ", {
+      assertSafePublicUrlFn: async () => {},
+      runYtDlpFn: async () =>
+        JSON.stringify({
+          title: "Cool Video",
+          uploader: "ChannelX",
+          duration_string: "3:32",
+          upload_date: "20261201",
+          description: "Video summary text",
+          age_limit: 0,
+          thumbnail: "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+        }),
+      fetchWithSafeRedirectsFn: async () => ({
+        res: new Response(Buffer.from([1, 2, 3]), { status: 200, headers: { "content-type": "image/jpeg" } }),
+        currentUrl: "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+      }),
+      normalizeImageFn: async () => "data:image/jpeg;base64,VEhVTUI=",
+    });
+    assert.equal(socialRes.ok, true);
+    assert.equal(socialRes.kind, "social_media");
+    assert.equal(socialRes.title, "Cool Video");
+    assert.equal(socialRes._visionImage.dataUrl, "data:image/jpeg;base64,VEhVTUI=");
+
+    await assert.rejects(
+      () =>
+        inspectUrlContent("https://youtu.be/nsfw123", {
+          assertSafePublicUrlFn: async () => {},
+          runYtDlpFn: async () => JSON.stringify({ title: "Adult clip", age_limit: 18 }),
+        }),
+      /NSFW or age-restricted/i,
+    );
+
+    await assert.rejects(
+      () => inspectUrlContent("http://127.0.0.1/secret"),
+      /Blocked|Unsupported|Raw IP/i,
+    );
+
+    // 15f: validateToolCall & executeToolCall for inspect_image & inspect_url
+    assert.equal(validateToolCall("inspect_image", { source: "attached" }, {}).ok, false);
+    assert.equal(
+      validateToolCall(
+        "inspect_image",
+        { source: "quoted" },
+        { quoted: { targetMsg: { key: { id: "q1" } }, inspect: { kind: "sticker", mime: "image/webp" } } },
+      ).ok,
+      true,
+    );
+    assert.equal(validateToolCall("inspect_url", { url: "ftp://example.com" }, {}).ok, false);
+    assert.equal(validateToolCall("inspect_url", { url: "https://example.com/post" }, {}).ok, true);
+
+    const rateLimitedInspect = await executeToolCall(
+      { function: { name: "inspect_url", arguments: JSON.stringify({ url: "https://example.com/post" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: { inspectUrl: async () => ({ ok: true }) },
+        checkJobRateLimit: () => ({ limited: true, shouldWarn: false }),
+      },
+    );
+    assert.equal(rateLimitedInspect.ok, false);
+    assert.match(rateLimitedInspect.error, /Rate limited/i);
+
+    const ssrfBlockedExec = await executeToolCall(
+      { function: { name: "inspect_url", arguments: JSON.stringify({ url: "http://169.254.169.254/latest" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: { inspectUrl: async () => ({ ok: true }) },
+        checkJobRateLimit: () => ({ limited: false }),
+      },
+    );
+    assert.equal(ssrfBlockedExec.ok, false);
+    assert.match(ssrfBlockedExec.error, /Blocked|Unsupported|Raw IP/i);
+
+    // 15g: End-to-end multimodal turn2 flow & SQLite memory hygiene (zero base64 persisted)
+    const dbPath = path.join(dir, "inspect-e2e.db");
+    const memory = createAiMemory({ dbPath, pruneIntervalMs: 0 });
+    const dmJid = "6285550001@s.whatsapp.net";
+    const llmCalls = [];
+    const sent = [];
+
+    const e2eHandler = createAiHandler({
+      config: loadAiConfig({
+        AI_ENABLED: "true",
+        AI_API_KEY: "test-key",
+        AI_DB_PATH: dbPath,
+        AI_DEBOUNCE_MS: "10",
+        AI_CHAT_COOLDOWN_MS: "0",
+      }),
+      memory,
+      client: {
+        chatCompletion: async ({ messages, tools }) => {
+          llmCalls.push({ messages, tools });
+          if (llmCalls.length === 1) {
+            return {
+              content: "",
+              toolCalls: [
+                {
+                  id: "call_inspect_1",
+                  type: "function",
+                  function: { name: "inspect_image", arguments: JSON.stringify({ source: "attached" }) },
+                },
+              ],
+            };
+          }
+          return { content: "itu foto kucing lagi tidur", toolCalls: [] };
+        },
+      },
+      sendSafe: async (jid, payload) => {
+        sent.push({ jid, payload });
+        return { key: { id: "bot_inspect_1" } };
+      },
+      getQuotedContext,
+      extractStickerMediaNode,
+      extractAudioMediaNode,
+      extractInspectImageNode,
+      extractResizeImageNode,
+      extractCompressMediaNode,
+      commandRunners: {
+        inspectImage: async () =>
+          inspectImageBuffer(Buffer.from([1, 2, 3]), {
+            mime: "image/jpeg",
+            kind: "image",
+            normalizeFn: async () => "data:image/jpeg;base64,VklTSU9OX1RFU1Q=",
+          }),
+      },
+      delayFn: async () => {},
+    });
+
+    try {
+      await e2eHandler.handleIncoming({
+        msg: makeMsg({
+          remoteJid: dmJid,
+          imageMessage: { mimetype: "image/jpeg", fileLength: 1234, caption: "pian ini gambar apa" },
+        }),
+        content: { imageMessage: { mimetype: "image/jpeg", fileLength: 1234, caption: "pian ini gambar apa" } },
+        remoteJid: dmJid,
+        senderJid: dmJid,
+        trimmed: "pian ini gambar apa",
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      assert.equal(llmCalls.length, 2);
+      assert.equal(llmCalls[1].tools, null);
+      const toolMsg = llmCalls[1].messages.find((m) => m.role === "tool");
+      assert.ok(toolMsg);
+      assert.ok(!toolMsg.content.includes("_visionImage"));
+      assert.ok(!toolMsg.content.includes("VklTSU9OX1RFU1Q="));
+
+      const visionUserMsg = llmCalls[1].messages.at(-1);
+      assert.equal(visionUserMsg.role, "user");
+      assert.equal(Array.isArray(visionUserMsg.content), true);
+      assert.equal(visionUserMsg.content[1].type, "image_url");
+      assert.equal(visionUserMsg.content[1].image_url.url, "data:image/jpeg;base64,VklTSU9OX1RFU1Q=");
+
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].payload.text, "itu foto kucing lagi tidur");
+
+      const savedHistory = memory.getHistory(dmJid);
+      assert.equal(savedHistory.length, 2);
+      assert.ok(!JSON.stringify(savedHistory).includes("data:image/"));
+      assert.ok(!JSON.stringify(savedHistory).includes("VklTSU9OX1RFU1Q="));
+
+      assert.match(buildSystemPrompt("Pian"), /inspect_image/);
+      assert.match(buildSystemPrompt("Pian"), /inspect_url/);
+
+      console.log("✅ AI Test 15 passed: image & URL inspection, vision turn2, SSRF guard, & memory hygiene");
+    } finally {
+      e2eHandler.shutdown();
     }
   });
 }
