@@ -857,11 +857,19 @@ const aiHandler = createAiHandler({
     textSticker: stickerCmd.runToolTextSticker,
     resize: resizeCmd.runToolResize,
     compress: compressCmd.runToolCompress,
-    inspectImage: async (_msg, { targetMsg, mediaInfo }) =>
-      withJobSlot(async () => {
-        const buf = await downloadMediaCapped(targetMsg, MAX_INSPECT_IMAGE_BYTES);
+    inspectImage: async (_msg, { targetMsg, mediaInfo }) => {
+      if (Number(mediaInfo?.fileLength || 0) > MAX_INSPECT_IMAGE_BYTES) {
+        throw userError("Image is too large to inspect (max 10 MB).");
+      }
+      return withJobSlot(async () => {
+        const buf = await downloadMediaCapped(
+          targetMsg,
+          MAX_INSPECT_IMAGE_BYTES,
+          "Image is too large to inspect (max 10 MB).",
+        );
         return inspectImageBuffer(buf, { mime: mediaInfo.mime, kind: mediaInfo.kind });
-      }),
+      });
+    },
     inspectUrl: async (_msg, { url }) => withJobSlot(async () => inspectUrlContent(url)),
     guide: async (msg, { topic }) => {
       const res = lookupCommandGuide(topic);

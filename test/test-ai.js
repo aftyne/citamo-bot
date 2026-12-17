@@ -2481,9 +2481,15 @@ async function runTests() {
     assert.equal(imgUrlRes._visionImage.dataUrl, "data:image/jpeg;base64,QUJD");
 
     const socialRes = await inspectUrlContent("https://youtu.be/dQw4w9WgXcQ", {
-      assertSafePublicUrlFn: async () => {},
-      runYtDlpFn: async () =>
-        JSON.stringify({
+      assertSafePublicUrlFn: async () => ({ hostname: "youtu.be" }),
+      runYtDlpFn: async (buildArgs) => {
+        assert.equal(typeof buildArgs, "function");
+        const args = buildArgs("/tmp/fake_job");
+        assert.ok(Array.isArray(args));
+        assert.ok(args.includes("--dump-single-json"));
+        assert.ok(args.includes("--"));
+        assert.equal(args.at(-1), "https://youtu.be/dQw4w9WgXcQ");
+        return JSON.stringify({
           title: "Cool Video",
           uploader: "ChannelX",
           duration_string: "3:32",
@@ -2491,7 +2497,8 @@ async function runTests() {
           description: "Video summary text",
           age_limit: 0,
           thumbnail: "https://i.ytimg.com/vi/abc/hqdefault.jpg",
-        }),
+        });
+      },
       fetchWithSafeRedirectsFn: async () => ({
         res: new Response(Buffer.from([1, 2, 3]), { status: 200, headers: { "content-type": "image/jpeg" } }),
         currentUrl: "https://i.ytimg.com/vi/abc/hqdefault.jpg",
@@ -2506,8 +2513,11 @@ async function runTests() {
     await assert.rejects(
       () =>
         inspectUrlContent("https://youtu.be/nsfw123", {
-          assertSafePublicUrlFn: async () => {},
-          runYtDlpFn: async () => JSON.stringify({ title: "Adult clip", age_limit: 18 }),
+          assertSafePublicUrlFn: async () => ({ hostname: "youtu.be" }),
+          runYtDlpFn: async (buildArgs) => {
+            assert.equal(typeof buildArgs, "function");
+            return JSON.stringify({ title: "Adult clip", age_limit: 18 });
+          },
         }),
       /NSFW or age-restricted/i,
     );
@@ -2651,6 +2661,368 @@ async function runTests() {
       console.log("✅ AI Test 15 passed: image & URL inspection, vision turn2, SSRF guard, & memory hygiene");
     } finally {
       e2eHandler.shutdown();
+    }
+  });
+
+  // 16. Audit regression tests (Items 1-9)
+  await withTempAiDir(async (dir) => {
+    // Item 1: Pathological HTML ReDoS, mixed/uppercase tag guardrail, & unclosed tags
+    const t0 = Date.now();
+    for (const bad of [
+      "<!--".repeat(120_000),
+      "<script>".repeat(60_000),
+      "<title>".repeat(60_000),
+      "<meta ".repeat(60_000),
+      "<".repeat(120_000),
+    ]) {
+      const res = extractHtmlSummary(bad);
+      assert.equal(typeof res.excerpt, "string");
+    }
+    assert.ok(Date.now() - t0 < 1500, "extractHtmlSummary should finish pathological inputs quickly");
+
+    const mixedHtml = `
+      <HTML>
+        <HEAD>
+          <Title>Mixed Case Title</TITLE>
+          <META PROPERTY="og:description" CONTENT="Keep Case Desc">
+        </HEAD>
+        <BODY>
+          <titlebar>NotTitle</titlebar>
+          <scripting>KeepScriptingText</scripting>
+          <SCRIPT type="text/javascript">alert("Bad")</SCRIPT>
+          <STYLE>.x{color:red}</STYLE>
+          <DIV>Visible Body Text</DIV>
+        </BODY>
+      </HTML>
+    `;
+    const mixedRes = extractHtmlSummary(mixedHtml);
+    assert.equal(mixedRes.title, "Mixed Case Title");
+    assert.equal(mixedRes.description, "Keep Case Desc");
+    assert.ok(mixedRes.excerpt.includes("Visible Body Text"));
+    assert.ok(mixedRes.excerpt.includes("KeepScriptingText"));
+    assert.ok(!mixedRes.excerpt.includes("alert"));
+    assert.ok(!mixedRes.excerpt.includes("color:red"));
+
+    const unclosedRes = extractHtmlSummary("<p>Before</p><script>console.log(1)");
+    assert.equal(unclosedRes.excerpt, "Before");
+    const unclosedComment = extractHtmlSummary("<p>Keep</p><!-- unclosed comment");
+    assert.equal(unclosedComment.excerpt, "Keep");
+
+    // Item 2: SVG rejection, corrupt RIFF WEBP, non-WebP with webp mime, & probeFn bomb guard
+    await assert.rejects(
+      () => normalizeImageBufferToDataUrl(Buffer.from("<svg></svg>"), { mime: "image/svg+xml" }),
+      /Unsupported image format/i,
+    );
+    await assert.rejects(
+      () => normalizeImageBufferToDataUrl(Buffer.from("RIFF1234WEBPcorrupt"), { mime: "image/webp" }),
+      /Could not read that image/i,
+    );
+    await assert.rejects(
+      () =>
+        normalizeImageBufferToDataUrl(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+          mime: "image/webp",
+          probeFn: async () => {
+            const err = new Error("Image is too large (max 8192px or 32 MP).");
+            err.isUserSafe = true;
+            throw err;
+          },
+        }),
+      /8192px/,
+    );
+    await assert.rejects(
+      () =>
+        normalizeImageBufferToDataUrl(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+          mime: "image/png",
+          probeFn: async () => ({ video: null, audio: null }),
+        }),
+      /Unsupported or unreadable image/i,
+    );
+
+    const svgRes = new Response("<svg></svg>", { status: 200, headers: { "content-type": "image/svg+xml" } });
+    await assert.rejects(
+      () =>
+        inspectUrlContent("https://example.com/icon.svg", {
+          assertSafePublicUrlFn: async () => ({ hostname: "example.com" }),
+          fetchWithSafeRedirectsFn: async () => ({ res: svgRes, currentUrl: "https://example.com/icon.svg" }),
+        }),
+      /file type I can't read/i,
+    );
+
+    // Item 3 & 9: inspect_url passes allowAnyPublicDomain: true & forwards initialParsed; download_media stays restricted
+    const seenAssertCalls = [];
+    const wikiExec = await executeToolCall(
+      { function: { name: "inspect_url", arguments: JSON.stringify({ url: "https://en.wikipedia.org/wiki/Node.js" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        assertSafeUrl: async (u, opts) => {
+          seenAssertCalls.push({ u, opts });
+        },
+        commandRunners: { inspectUrl: async () => ({ ok: true, kind: "webpage" }) },
+        checkJobRateLimit: () => ({ limited: false }),
+      },
+    );
+    assert.equal(wikiExec.ok, true);
+    assert.deepEqual(seenAssertCalls[0], {
+      u: "https://en.wikipedia.org/wiki/Node.js",
+      opts: { allowAnyPublicDomain: true },
+    });
+
+    const dlBlocked = await executeToolCall(
+      { function: { name: "download_media", arguments: JSON.stringify({ url: "https://example.com/video.mp4", mode: "video" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: { download: async () => ({ ok: true }) },
+        checkJobRateLimit: () => ({ limited: false }),
+      },
+    );
+    assert.equal(dlBlocked.ok, false);
+    assert.match(dlBlocked.error, /Unsupported/i);
+
+    const grabberBlocked = await executeToolCall(
+      { function: { name: "inspect_url", arguments: JSON.stringify({ url: "https://grabify.link/abc123" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: { inspectUrl: async () => ({ ok: true }) },
+        checkJobRateLimit: () => ({ limited: false }),
+      },
+    );
+    assert.equal(grabberBlocked.ok, false);
+    assert.match(grabberBlocked.error, /Blocked/i);
+
+    const nsfwBlocked = await executeToolCall(
+      { function: { name: "inspect_url", arguments: JSON.stringify({ url: "https://pornhub.com/view_video.php?viewkey=1" }) } },
+      {
+        msg: makeMsg(),
+        senderJid: "628111@s.whatsapp.net",
+        mediaContext: {},
+        commandRunners: { inspectUrl: async () => ({ ok: true }) },
+        checkJobRateLimit: () => ({ limited: false }),
+      },
+    );
+    assert.equal(nsfwBlocked.ok, false);
+    assert.match(nsfwBlocked.error, /NSFW|Blocked/i);
+
+    const fakeParsed = { hostname: "example.com" };
+    let forwardedInitialParsed = null;
+    await inspectUrlContent("https://example.com/page", {
+      assertSafePublicUrlFn: async (_u, opts) => {
+        assert.equal(opts?.allowAnyPublicDomain, true);
+        return fakeParsed;
+      },
+      fetchWithSafeRedirectsFn: async (_u, opts) => {
+        forwardedInitialParsed = opts?.initialParsed;
+        return {
+          res: new Response("<html><title>Ok</title><body><p>Hi</p></body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          }),
+          currentUrl: "https://example.com/page",
+        };
+      },
+    });
+    assert.equal(forwardedInitialParsed, fakeParsed);
+
+    // Item 5: Pinterest real return shape ({ kind: "image"|"carousel", images, title })
+    const pinRes = await inspectUrlContent("https://www.pinterest.com/pin/123456/", {
+      assertSafePublicUrlFn: async () => ({ hostname: "www.pinterest.com" }),
+      resolvePinterestMediaFn: async () => ({
+        kind: "image",
+        images: ["https://i.pinimg.com/orig.jpg"],
+        title: "Cute Plushie",
+      }),
+      fetchWithSafeRedirectsFn: async () => ({
+        res: new Response(Buffer.from([0xff, 0xd8, 0xff]), { status: 200, headers: { "content-type": "image/jpeg" } }),
+        currentUrl: "https://i.pinimg.com/orig.jpg",
+      }),
+      normalizeImageFn: async () => "data:image/jpeg;base64,UElO",
+    });
+    assert.equal(pinRes.ok, true);
+    assert.equal(pinRes.kind, "image");
+    assert.equal(pinRes.title, "Cute Plushie");
+    assert.equal(pinRes._visionImage.dataUrl, "data:image/jpeg;base64,UElO");
+
+    // Item 5 + Item 2: fetchAndNormalizeImageUrl rejects non-image content-type before reading body
+    await assert.rejects(
+      () =>
+        inspectUrlContent("https://www.pinterest.com/pin/999/", {
+          assertSafePublicUrlFn: async () => ({ hostname: "www.pinterest.com" }),
+          resolvePinterestMediaFn: async () => ({
+            kind: "carousel",
+            images: ["https://i.pinimg.com/not_img"],
+            title: "Pin",
+          }),
+          fetchWithSafeRedirectsFn: async (u) => {
+            if (u === "https://i.pinimg.com/not_img") {
+              return {
+                res: new Response("<html>not image</html>", { status: 200, headers: { "content-type": "text/html" } }),
+                currentUrl: u,
+              };
+            }
+            return {
+              res: new Response("not found", { status: 404, headers: { "content-type": "text/plain" } }),
+              currentUrl: u,
+            };
+          },
+        }),
+      /Could not load that link/,
+    );
+
+    // Item 9: og:description NSFW check
+    await assert.rejects(
+      () =>
+        inspectUrlContent("https://example.com/clean-title", {
+          assertSafePublicUrlFn: async () => ({ hostname: "example.com" }),
+          fetchWithSafeRedirectsFn: async () => ({
+            res: new Response(
+              '<html><head><title>Clean Title</title><meta property="og:description" content="xnxx porn video"></head><body>Hi</body></html>',
+              { status: 200, headers: { "content-type": "text/html" } },
+            ),
+            currentUrl: "https://example.com/clean-title",
+          }),
+        }),
+      /NSFW or age-restricted/i,
+    );
+
+    // Item 8: Command guide accuracy
+    assert.match(lookupCommandGuide("cclip").text, /<= 50 MB/);
+    assert.doesNotMatch(lookupCommandGuide("cclip").text, /100 MB/);
+    assert.match(lookupCommandGuide("ccomp").text, /videos <= 50 MB/);
+    assert.doesNotMatch(lookupCommandGuide("ccomp").text, /100 MB/);
+    assert.match(lookupCommandGuide("cpdf").text, /done, undo, status, cancel/);
+    assert.doesNotMatch(lookupCommandGuide("cpng").text, /1,3/);
+
+    // Item 9: Fact ID parsing (#1 accepted, 1abc and #0 rejected)
+    const factDbPath = path.join(dir, "fact-id.db");
+    const factMem = createAiMemory({ dbPath: factDbPath, pruneIntervalMs: 0 });
+    try {
+      const added = factMem.addFact("global", "Pian is a pink plushie", "owner");
+      assert.equal(added.ok, true);
+      const edited = factMem.updateFact(`#${added.id}`, "Pian is a pink plushie pig", ["global"]);
+      assert.equal(edited.ok, true);
+      assert.equal(factMem.updateFact("1abc", "bad", ["global"]).error, "Invalid fact ID.");
+      assert.equal(factMem.deleteFact("#0", ["global"]).error, "Invalid fact ID.");
+      const deleted = factMem.deleteFact(`#${added.id}`, ["global"]);
+      assert.equal(deleted.ok, true);
+    } finally {
+      factMem.close();
+    }
+
+    // Item 7: Non-owner /pian fallback hides owner commands & activeChats lock works even with AI_CHAT_COOLDOWN_MS=0
+    const lockDbPath = path.join(dir, "lock.db");
+    const lockMem = createAiMemory({ dbPath: lockDbPath, pruneIntervalMs: 0 });
+    let lockHandler = null;
+    let releaseFirst;
+    try {
+      const ownerJid = "6289990000@s.whatsapp.net";
+      const strangerJid = "6281110000@s.whatsapp.net";
+      const grpJid = "120363000111@g.us";
+      lockMem.addAllowed("group", "120363000111", ownerJid);
+
+      const replies = [];
+      let callCount = 0;
+      lockHandler = createAiHandler({
+        config: loadAiConfig({
+          AI_ENABLED: "true",
+          AI_API_KEY: "test-key",
+          AI_DB_PATH: lockDbPath,
+          AI_DEBOUNCE_MS: "10",
+          AI_CHAT_COOLDOWN_MS: "0",
+          AI_OWNER_JIDS: ownerJid,
+        }),
+        memory: lockMem,
+        client: {
+          chatCompletion: async () => {
+            callCount += 1;
+            if (callCount === 1) {
+              await new Promise((r) => {
+                releaseFirst = r;
+              });
+              throw new Error("boom");
+            }
+            return { content: "halo balik", toolCalls: [] };
+          },
+        },
+        sendSafe: async (jid, payload) => {
+          replies.push({ jid, text: payload.text });
+          return { key: { id: `m_${replies.length}` } };
+        },
+        getQuotedContext,
+        extractStickerMediaNode,
+        extractAudioMediaNode,
+        extractInspectImageNode,
+        extractResizeImageNode,
+        extractCompressMediaNode,
+        delayFn: async () => {},
+        stylizeFn: (t) => t,
+      });
+
+      await lockHandler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpJid, participant: strangerJid }),
+        remoteJid: grpJid,
+        senderJid: strangerJid,
+        args: [],
+      });
+      const strangerHelp = replies.at(-1).text;
+      assert.match(strangerHelp, /forget/i);
+      assert.doesNotMatch(strangerHelp, /\ballow\b|\bremove\b|\bremember\b|fact edit/i);
+
+      await lockHandler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpJid, participant: ownerJid }),
+        remoteJid: grpJid,
+        senderJid: ownerJid,
+        args: [],
+      });
+      const ownerHelp = replies.at(-1).text;
+      assert.match(ownerHelp, /\ballow\b/);
+      assert.match(ownerHelp, /\bremember\b/);
+
+      // Overlapping burst with cooldown=0: 2nd burst must be skipped while 1st is in flight;
+      // after 1st throws, finally must release activeChats so 3rd burst succeeds.
+      await lockHandler.handleIncoming({
+        msg: makeMsg({ remoteJid: grpJid, participant: strangerJid, text: "hai pian" }),
+        content: { conversation: "hai pian" },
+        remoteJid: grpJid,
+        senderJid: strangerJid,
+        trimmed: "hai pian",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(callCount, 1);
+
+      await lockHandler.handleIncoming({
+        msg: makeMsg({ remoteJid: grpJid, participant: ownerJid, text: "hai pian" }),
+        content: { conversation: "hai pian" },
+        remoteJid: grpJid,
+        senderJid: ownerJid,
+        trimmed: "hai pian",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(callCount, 1, "overlapping burst should be skipped while activeChats holds lock");
+
+      releaseFirst();
+      await new Promise((r) => setTimeout(r, 30));
+
+      await lockHandler.handleIncoming({
+        msg: makeMsg({ remoteJid: grpJid, participant: ownerJid, text: "hai pian" }),
+        content: { conversation: "hai pian" },
+        remoteJid: grpJid,
+        senderJid: ownerJid,
+        trimmed: "hai pian",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(callCount, 2, "activeChats lock must be released in finally even on error");
+      assert.equal(replies.at(-1).text, "halo balik");
+
+      console.log("✅ AI Test 16 passed: audit regression tests (Items 1-9)");
+    } finally {
+      releaseFirst?.();
+      lockHandler?.shutdown();
+      lockMem.close();
     }
   });
 }
