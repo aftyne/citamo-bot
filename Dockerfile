@@ -3,14 +3,19 @@ FROM node:24-slim
 
 # System dependencies: ffmpeg/ffprobe, poppler-utils (pdftoppm/pdfinfo), fonts, python3-venv for yt-dlp (noexec /tmp safe)
 RUN apt-get update && \
+    NARROW_FONT_PKG="fonts-liberation" && \
+    if apt-cache show fonts-liberation-sans-narrow 2>/dev/null | grep -q '^Package: fonts-liberation-sans-narrow$'; then \
+      NARROW_FONT_PKG="fonts-liberation-sans-narrow"; \
+    fi && \
     apt-get install -y --no-install-recommends \
       ca-certificates \
       ffmpeg \
       fonts-dejavu-core \
-      fonts-liberation-sans-narrow \
+      "$NARROW_FONT_PKG" \
       poppler-utils \
       python3 \
       python3-venv \
+    && test -f /usr/share/fonts/truetype/liberation/LiberationSansNarrow-Regular.ttf \
     && rm -rf /var/lib/apt/lists/*
 
 # Bust only the yt-dlp layer during scheduled refreshes (--build-arg YTDLP_CACHE_BUST=...)
