@@ -8,6 +8,7 @@ import {
   downloadVideo,
   FFMPEG_SAFE_INPUT_PROTOCOLS,
   FFMPEG_THREAD_ARGS,
+  formatClipTimestamp,
   isPinterestUrl,
   resolvePinterestMedia,
   run,
@@ -15,6 +16,7 @@ import {
   userError,
   withJobDir,
 } from './downloader.js';
+import { parseTimestamp } from './lib/clip.js';
 
 const MAX_FETCH_BYTES = 15 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 15_000;
@@ -478,7 +480,7 @@ function buildAnimatedFilter(innerSize, crop, fps, denoise = false) {
 export async function convertToStickerWebp(
   inputPath,
   outputPath,
-  { isAnimated = false, crop = false, maxDurationSec = 6, rawRgbaSize = null, denoise = false } = {},
+  { isAnimated = false, crop = false, maxDurationSec = 6, startSec = 0, rawRgbaSize = null, denoise = false } = {},
 ) {
   const baseFilter = crop ? CROP_FILTER : FIT_FILTER;
 
@@ -543,9 +545,10 @@ export async function convertToStickerWebp(
       [
         '-y',
         ...FFMPEG_THREAD_ARGS,
-        '-t', String(duration),
+        ...(startSec > 0 ? ['-ss', String(startSec)] : []),
         ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         '-i', inputPath,
+        '-t', String(duration),
         '-vf', buildAnimatedFilter(tier.innerSize, crop, tier.fps, denoise),
         '-loop', '0',
         '-c:v', 'libwebp',
@@ -1198,32 +1201,79 @@ export function parseSoundStickerArgs(tokens = []) {
   let crop = false;
   let url = null;
   let durationSec = SOUND_STICKER_DEFAULT_DURATION_SEC;
+  let startSec = 0;
 
-  for (const token of tokens) {
+  const INVALID_START_MSG = 'Invalid start time. Examples: `0:15`, `1:05`, or `0:15-0:23`.';
+  const INVALID_DUR_MSG = 'Sound sticker duration must be 1 to 10 seconds (for example `.cscs 10s`).';
+  const parseDurationToken = (tok) => {
+    if (!/^\d+s?$/i.test(tok)) {
+      throw userError(INVALID_DUR_MSG);
+    }
+    const n = Number.parseInt(tok, 10);
+    if (n < 1) {
+      throw userError(INVALID_DUR_MSG);
+    }
+    return Math.min(n, SOUND_STICKER_MAX_DURATION_SEC);
+  };
+
+  for (const raw of tokens) {
+    const token = String(raw ?? '').trim();
+    if (!token) continue;
     const lower = token.toLowerCase();
     if (lower === 'crop') {
       crop = true;
     } else if (!url && /^https?:\/\//i.test(token)) {
       url = token;
+    } else if (token.startsWith('+')) {
+      durationSec = parseDurationToken(token.slice(1));
+    } else if (token.includes('-') && !token.startsWith('-')) {
+      const parts = token.split('-');
+      if (parts.length !== 2 || !parts[0] || !parts[1]) {
+        throw userError(INVALID_START_MSG);
+      }
+      const leftSec = parseTimestamp(parts[0]);
+      const rightSec = parseTimestamp(parts[1]);
+      if (leftSec === null || rightSec === null) {
+        throw userError(INVALID_START_MSG);
+      }
+      if (rightSec <= leftSec) {
+        throw userError('End time must be after start time.');
+      }
+      const rawDur = rightSec - leftSec;
+      if (rawDur < 1) {
+        throw userError(INVALID_DUR_MSG);
+      }
+      startSec = leftSec;
+      durationSec = Math.min(Math.round(rawDur), SOUND_STICKER_MAX_DURATION_SEC);
+    } else if (token.includes('+') && !token.startsWith('+')) {
+      const parts = token.split('+');
+      if (parts.length !== 2 || !parts[0] || !parts[1]) {
+        throw userError(INVALID_START_MSG);
+      }
+      const leftSec = parseTimestamp(parts[0]);
+      if (leftSec === null) {
+        throw userError(INVALID_START_MSG);
+      }
+      startSec = leftSec;
+      durationSec = parseDurationToken(parts[1]);
+    } else if (token.includes(':')) {
+      const parsed = parseTimestamp(token);
+      if (parsed === null) {
+        throw userError(INVALID_START_MSG);
+      }
+      startSec = parsed;
     } else if (/^-?\d+(?:\.\d+)?s?$/i.test(token)) {
-      if (!/^\d+s?$/i.test(token)) {
-        throw userError('Sound sticker duration must be 1 to 10 seconds (for example `.cscs 10s`).');
-      }
-      const n = Number.parseInt(token, 10);
-      if (n < 1) {
-        throw userError('Sound sticker duration must be 1 to 10 seconds (for example `.cscs 10s`).');
-      }
-      durationSec = Math.min(n, SOUND_STICKER_MAX_DURATION_SEC);
+      durationSec = parseDurationToken(token);
     }
   }
 
-  return { crop, url, durationSec };
+  return { crop, url, durationSec, startSec };
 }
 
 export async function convertToSoundStickerAudio(
   inputPath,
   outputPath,
-  { maxDurationSec = SOUND_STICKER_DEFAULT_DURATION_SEC, skipProbe = false } = {},
+  { maxDurationSec = SOUND_STICKER_DEFAULT_DURATION_SEC, startSec = 0, skipProbe = false } = {},
 ) {
   if (!skipProbe) {
     const probe = await probeAudioStream(inputPath);
@@ -1241,6 +1291,7 @@ export async function convertToSoundStickerAudio(
       [
         '-y',
         ...FFMPEG_THREAD_ARGS,
+        ...(startSec > 0 ? ['-ss', String(startSec)] : []),
         ...FFMPEG_SAFE_INPUT_PROTOCOLS,
         '-i', inputPath,
         '-t', String(maxDurationSec),
@@ -1294,6 +1345,9 @@ export async function createSoundSticker({
   sameVideoSource = false,
   crop = false,
   maxDurationSec = SOUND_STICKER_DEFAULT_DURATION_SEC,
+  startSec = 0,
+  visualStartSec = null,
+  audioStartSec = null,
   packName = 'Citamo Bot',
   author = 'citamo-bot',
 } = {}) {
@@ -1301,6 +1355,15 @@ export async function createSoundSticker({
     throw userError('Sound sticker duration must be 1 to 10 seconds (for example `.cscs 10s`).');
   }
   const requestedDurationSec = Math.min(maxDurationSec, SOUND_STICKER_MAX_DURATION_SEC);
+  const normalizeStart = (val) => {
+    const n = Number(val ?? 0);
+    if (!Number.isFinite(n) || n < 0 || n > 86400) {
+      throw userError('Invalid start time. Examples: `0:15`, `1:05`, or `0:15-0:23`.');
+    }
+    return Math.round(n * 1000) / 1000;
+  };
+  const baseStartSec = normalizeStart(startSec);
+  const effectiveAudioStartSec = audioStartSec !== null ? normalizeStart(audioStartSec) : baseStartSec;
 
   return withJobDir('soundsticker', async (jobDir, cleanup) => {
     try {
@@ -1367,16 +1430,35 @@ export async function createSoundSticker({
         throw err;
       }
 
-      const clampToSource = (sourceDur) =>
-        sourceDur > 0 ? Number(Math.min(requestedDurationSec, sourceDur).toFixed(3)) : requestedDurationSec;
-      const visualDurationSec = animated ? clampToSource(visualProbe.audioDurationSec) : requestedDurationSec;
-      const audioDurationSec = clampToSource(sameVideoSource ? visualProbe.audioDurationSec : audioProbe.durationSec);
+      const effectiveVisualStartSec = animated
+        ? (visualStartSec !== null ? normalizeStart(visualStartSec) : (sameVideoSource ? baseStartSec : 0))
+        : 0;
+
+      const clampRemaining = (sourceDur, seekSec, label) => {
+        if (!(sourceDur > 0)) return requestedDurationSec;
+        const remaining = sourceDur - seekSec;
+        if (remaining < 0.2) {
+          throw userError(
+            `Start time (${formatClipTimestamp(seekSec)}) is past the ${label} length (${formatClipTimestamp(sourceDur)}).`,
+          );
+        }
+        return Number(Math.min(requestedDurationSec, remaining).toFixed(3));
+      };
+      const visualDurationSec = animated
+        ? clampRemaining(visualProbe.audioDurationSec, effectiveVisualStartSec, 'video')
+        : requestedDurationSec;
+      const audioDurationSec = clampRemaining(
+        sameVideoSource ? visualProbe.audioDurationSec : audioProbe.durationSec,
+        effectiveAudioStartSec,
+        sameVideoSource ? 'video' : 'audio',
+      );
 
       const encodeVisual = async () => {
         await convertToStickerWebp(resolvedVisualPath, webpPath, {
           isAnimated: animated,
           crop,
           maxDurationSec: visualDurationSec,
+          startSec: effectiveVisualStartSec,
           denoise: animated && !visualProbe.hasAlpha,
         });
         const rawWebp = await fs.promises.readFile(webpPath);
@@ -1392,6 +1474,7 @@ export async function createSoundSticker({
         encodeVisual(),
         convertToSoundStickerAudio(resolvedAudioPath, oggPath, {
           maxDurationSec: audioDurationSec,
+          startSec: effectiveAudioStartSec,
           skipProbe: true,
         }),
       ]);

@@ -195,12 +195,13 @@ async function runTests() {
     console.log("✅ Test 2 passed: createSoundSticker validation & temp dir cleanup");
   }
 
-  // 2b. parseSoundStickerArgs defaults, order-independence, and 1-10s validation
+  // 2b. parseSoundStickerArgs defaults, order-independence, start timestamps, and 1-10s validation
   {
     assert.deepEqual(parseSoundStickerArgs([]), {
       crop: false,
       url: null,
       durationSec: SOUND_STICKER_DEFAULT_DURATION_SEC,
+      startSec: 0,
     });
     assert.equal(SOUND_STICKER_DEFAULT_DURATION_SEC, 6);
     assert.equal(SOUND_STICKER_MAX_DURATION_SEC, 10);
@@ -209,40 +210,97 @@ async function runTests() {
       crop: false,
       url: null,
       durationSec: 10,
+      startSec: 0,
     });
     assert.deepEqual(parseSoundStickerArgs(["10"]), {
       crop: false,
       url: null,
       durationSec: 10,
+      startSec: 0,
     });
     assert.deepEqual(parseSoundStickerArgs(["8s", "crop", "https://example.com/v.mp4"]), {
       crop: true,
       url: "https://example.com/v.mp4",
       durationSec: 8,
+      startSec: 0,
     });
     assert.deepEqual(parseSoundStickerArgs(["crop", "https://example.com/v.mp4", "1"]), {
       crop: true,
       url: "https://example.com/v.mp4",
       durationSec: 1,
+      startSec: 0,
     });
 
     assert.deepEqual(parseSoundStickerArgs(["11"]), {
       crop: false,
       url: null,
       durationSec: 10,
+      startSec: 0,
     });
     assert.deepEqual(parseSoundStickerArgs(["15s"]), {
       crop: false,
       url: null,
       durationSec: 10,
+      startSec: 0,
     });
     assert.deepEqual(parseSoundStickerArgs(["999s", "crop"]), {
       crop: true,
       url: null,
       durationSec: 10,
+      startSec: 0,
     });
 
-    for (const bad of ["0", "0s", "-3", "-3s", "3.5s"]) {
+    // Start timestamp, range, and offset+duration parsing
+    assert.deepEqual(parseSoundStickerArgs(["0:15"]), {
+      crop: false,
+      url: null,
+      durationSec: SOUND_STICKER_DEFAULT_DURATION_SEC,
+      startSec: 15,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["crop", "0:15", "8s", "https://example.com/v.mp4"]), {
+      crop: true,
+      url: "https://example.com/v.mp4",
+      durationSec: 8,
+      startSec: 15,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["1:05.5", "4s"]), {
+      crop: false,
+      url: null,
+      durationSec: 4,
+      startSec: 65.5,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["0:15-0:23"]), {
+      crop: false,
+      url: null,
+      durationSec: 8,
+      startSec: 15,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["15s-21s"]), {
+      crop: false,
+      url: null,
+      durationSec: 6,
+      startSec: 15,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["0:15-0:40"]), {
+      crop: false,
+      url: null,
+      durationSec: 10,
+      startSec: 15,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["0:15+8s"]), {
+      crop: false,
+      url: null,
+      durationSec: 8,
+      startSec: 15,
+    });
+    assert.deepEqual(parseSoundStickerArgs(["0:15", "+8s"]), {
+      crop: false,
+      url: null,
+      durationSec: 8,
+      startSec: 15,
+    });
+
+    for (const bad of ["0", "0s", "-3", "-3s", "3.5s", "0:15-0:15.5", "+0s"]) {
       assert.throws(
         () => parseSoundStickerArgs([bad]),
         (err) => err?.isUserSafe === true && /1 to 10 seconds/i.test(err.message),
@@ -250,7 +308,19 @@ async function runTests() {
       );
     }
 
-    console.log("✅ Test 2b passed: parseSoundStickerArgs defaults, >10s clamping, & <=0 validation");
+    assert.throws(
+      () => parseSoundStickerArgs(["0:20-0:15"]),
+      (err) => err?.isUserSafe === true && /after start time/i.test(err.message),
+    );
+    for (const badStart of ["0:99", "-0:10", "0:15-abc"]) {
+      assert.throws(
+        () => parseSoundStickerArgs([badStart]),
+        (err) => err?.isUserSafe === true && /Invalid start time/i.test(err.message),
+        `Expected invalid start "${badStart}" to throw`,
+      );
+    }
+
+    console.log("✅ Test 2b passed: parseSoundStickerArgs defaults, start timestamps, >10s clamping, & validation");
   }
 
   // 3. Optional live ffmpeg test (skips gracefully if ffmpeg is absent on local PATH)
@@ -464,7 +534,56 @@ async function runTests() {
           );
         }
 
-        console.log("✅ Test 3 passed: live ffmpeg sound sticker creation, source-length clamping, >10s cap, & dense noise fallback");
+        // Start timestamp seeking on video & separate static+audio
+        const sixSecVidPath = path.join(tmpDir, "six_sec.mp4");
+        await execFilePromise("ffmpeg", [
+          "-y",
+          "-f", "lavfi", "-i", "color=c=red:s=320x240:r=15:d=6",
+          "-f", "lavfi", "-i", "sine=frequency=520:duration=6",
+          "-c:v", "libx264", "-pix_fmt", "yuv420p",
+          "-c:a", "aac",
+          sixSecVidPath,
+        ]);
+
+        const seekVidRes = await createSoundSticker({
+          visualPath: sixSecVidPath,
+          visualMime: "video/mp4",
+          sameVideoSource: true,
+          startSec: 3,
+          maxDurationSec: 6,
+        });
+        assert.equal(seekVidRes.isAnimated, true);
+        assert.ok(seekVidRes.audioSeconds >= 2 && seekVidRes.audioSeconds <= 4);
+        assert.ok(seekVidRes.stickerBuffer.length <= 500 * 1024);
+        assert.ok(seekVidRes.audioBuffer.length > 0);
+        const seekWebpDur = await getWebpDurationSec(seekVidRes.stickerBuffer);
+        assert.ok(seekWebpDur > 2.0 && seekWebpDur <= 3.6, `Expected ~3s WebP from startSec=3, got ${seekWebpDur}s`);
+
+        await assert.rejects(
+          () =>
+            createSoundSticker({
+              visualPath: sixSecVidPath,
+              visualMime: "video/mp4",
+              sameVideoSource: true,
+              startSec: 10,
+              maxDurationSec: 6,
+            }),
+          (err) => err?.isUserSafe === true && /past the video length/i.test(err.message),
+        );
+
+        const seekAudioOnlyRes = await createSoundSticker({
+          visualBuffer: staticPng,
+          visualMime: "image/png",
+          audioPath: sixSecVidPath,
+          audioMime: "video/mp4",
+          audioStartSec: 3,
+          maxDurationSec: 2,
+        });
+        assert.equal(seekAudioOnlyRes.isAnimated, false);
+        assert.ok(seekAudioOnlyRes.audioSeconds >= 1 && seekAudioOnlyRes.audioSeconds <= 2);
+        assert.ok(seekAudioOnlyRes.stickerBuffer.length <= 100 * 1024);
+
+        console.log("✅ Test 3 passed: live ffmpeg sound sticker creation, seeking, clamping, >10s cap, & dense noise fallback");
       } finally {
         await fs.promises.rm(tmpDir, { recursive: true, force: true });
       }

@@ -1949,12 +1949,22 @@ async function runTests() {
 
     const ssUrlVal = validateToolCall(
       "make_sound_sticker",
-      { url: "https://vt.tiktok.com/ZSYabc/", duration_sec: 8, crop: true },
+      { url: "https://vt.tiktok.com/ZSYabc/", duration_sec: 8, start_time: "0:15", crop: true },
       {},
     );
     assert.equal(ssUrlVal.ok, true);
     assert.equal(ssUrlVal.args.durationSec, 8);
+    assert.equal(ssUrlVal.args.startSec, 15);
     assert.equal(ssUrlVal.args.crop, true);
+
+    assert.equal(
+      validateToolCall(
+        "make_sound_sticker",
+        { url: "https://vt.tiktok.com/ZSYabc/", start_time: "not-a-time" },
+        {},
+      ).ok,
+      false,
+    );
 
     const ssVidVal = validateToolCall("make_sound_sticker", { source: "attached" }, mediaVideoCtx);
     assert.equal(ssVidVal.ok, true);
