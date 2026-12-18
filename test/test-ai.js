@@ -2544,6 +2544,147 @@ async function runTests() {
       /Blocked|Unsupported|Raw IP/i,
     );
 
+    // 15e-tiktok: TikTok video & /photo/ carousel via TikWM, NSFW block, geo-block guard, & yt-dlp fallback
+    let ttYtDlpCalls = 0;
+    const ttVideoRes = await inspectUrlContent("https://vt.tiktok.com/ZTest123/", {
+      assertSafePublicUrlFn: async () => ({ hostname: "vt.tiktok.com" }),
+      resolveTikTokUrlFn: async () => ({
+        canonicalUrl: "https://vt.tiktok.com/ZTest123/",
+        isPhotoMode: false,
+        geoBlocked: true,
+      }),
+      fetchTikWmMediaFn: async () => ({
+        kind: "video",
+        title: "Kucing lucu lompat",
+        author: "Budi (@budi)",
+        duration: 15,
+        musicTitle: "Funny Sound",
+        coverUrl: "https://p16-sign.tiktokcdn.com/cover.jpg",
+        videoUrl: "https://cdn.example/v.mp4",
+      }),
+      runYtDlpFn: async () => {
+        ttYtDlpCalls += 1;
+        return "{}";
+      },
+      fetchWithSafeRedirectsFn: async () => ({
+        res: new Response(Buffer.from([1, 2, 3]), { status: 200, headers: { "content-type": "image/jpeg" } }),
+        currentUrl: "https://p16-sign.tiktokcdn.com/cover.jpg",
+      }),
+      normalizeImageFn: async () => "data:image/jpeg;base64,Q09WRVI=",
+    });
+    assert.equal(ttYtDlpCalls, 0);
+    assert.equal(ttVideoRes.ok, true);
+    assert.equal(ttVideoRes.kind, "social_media");
+    assert.equal(ttVideoRes.title, "Kucing lucu lompat");
+    assert.equal(ttVideoRes.uploader, "Budi (@budi)");
+    assert.equal(ttVideoRes.duration, "15s");
+    assert.equal(ttVideoRes.music, "Funny Sound");
+    assert.equal(ttVideoRes._visionImage.dataUrl, "data:image/jpeg;base64,Q09WRVI=");
+
+    let fetchedPreviewUrl = "";
+    const ttCarouselRes = await inspectUrlContent("https://www.tiktok.com/@user/photo/123456", {
+      assertSafePublicUrlFn: async () => ({ hostname: "www.tiktok.com" }),
+      resolveTikTokUrlFn: async (u) => ({
+        canonicalUrl: u,
+        isPhotoMode: true,
+        photoId: "123456",
+        geoBlocked: false,
+      }),
+      fetchTikWmMediaFn: async () => ({
+        kind: "carousel",
+        title: "Meme slide",
+        author: "MemeMaker",
+        slideUrls: [
+          "https://p16-sign.tiktokcdn.com/s1.jpg",
+          "https://p16-sign.tiktokcdn.com/s2.jpg",
+        ],
+      }),
+      runYtDlpFn: async () => {
+        throw new Error("yt-dlp must not run on /photo/ carousel");
+      },
+      fetchWithSafeRedirectsFn: async (u) => {
+        fetchedPreviewUrl = u;
+        return {
+          res: new Response(Buffer.from([1, 2, 3]), { status: 200, headers: { "content-type": "image/jpeg" } }),
+          currentUrl: u,
+        };
+      },
+      normalizeImageFn: async () => "data:image/jpeg;base64,U0xJRFEx",
+    });
+    assert.equal(ttCarouselRes.kind, "social_media_carousel");
+    assert.equal(ttCarouselRes.slideCount, 2);
+    assert.equal(fetchedPreviewUrl, "https://p16-sign.tiktokcdn.com/s1.jpg");
+    assert.equal(ttCarouselRes._visionImage.dataUrl, "data:image/jpeg;base64,U0xJRFEx");
+
+    let nsfwFallthroughCalls = 0;
+    await assert.rejects(
+      () =>
+        inspectUrlContent("https://www.tiktok.com/@user/video/999", {
+          assertSafePublicUrlFn: async () => ({ hostname: "www.tiktok.com" }),
+          resolveTikTokUrlFn: async (u) => ({ canonicalUrl: u, isPhotoMode: false, geoBlocked: false }),
+          fetchTikWmMediaFn: async () => ({
+            kind: "video",
+            title: "Hardcore porn clip",
+            coverUrl: "https://p16-sign.tiktokcdn.com/c.jpg",
+          }),
+          runYtDlpFn: async () => {
+            nsfwFallthroughCalls += 1;
+            return "{}";
+          },
+          fetchWithSafeRedirectsFn: async () => {
+            nsfwFallthroughCalls += 1;
+            return { res: new Response("", { status: 200 }), currentUrl: "https://www.tiktok.com" };
+          },
+        }),
+      /NSFW or age-restricted/i,
+    );
+    assert.equal(nsfwFallthroughCalls, 0);
+
+    let htmlFallbackCalls = 0;
+    await assert.rejects(
+      () =>
+        inspectUrlContent("https://vt.tiktok.com/ZGeoBlocked/", {
+          assertSafePublicUrlFn: async () => ({ hostname: "vt.tiktok.com" }),
+          resolveTikTokUrlFn: async () => ({
+            canonicalUrl: "https://vt.tiktok.com/ZGeoBlocked/",
+            isPhotoMode: false,
+            geoBlocked: true,
+          }),
+          fetchTikWmMediaFn: async () => null,
+          runYtDlpFn: async () => {
+            throw new Error("yt-dlp failed");
+          },
+          fetchWithSafeRedirectsFn: async () => {
+            htmlFallbackCalls += 1;
+            return { res: new Response("<html>TikTok About</html>", { status: 200 }), currentUrl: "https://www.tiktok.com/in/about" };
+          },
+        }),
+      /Could not load that TikTok post right now/i,
+    );
+    assert.equal(htmlFallbackCalls, 0, "Geo-blocked TikTok must never fall through to raw HTML /about page");
+
+    let fallbackCanonicalUrl = "";
+    const ttYtDlpFallback = await inspectUrlContent("https://vt.tiktok.com/ZFallback/", {
+      assertSafePublicUrlFn: async () => ({ hostname: "vt.tiktok.com" }),
+      resolveTikTokUrlFn: async () => ({
+        canonicalUrl: "https://www.tiktok.com/@creator/video/777",
+        isPhotoMode: false,
+        geoBlocked: false,
+      }),
+      fetchTikWmMediaFn: async () => null,
+      runYtDlpFn: async (buildArgs) => {
+        fallbackCanonicalUrl = buildArgs("/tmp/fake").at(-1);
+        return JSON.stringify({
+          title: "Fallback TikTok",
+          uploader: "Creator",
+          duration_string: "0:20",
+        });
+      },
+    });
+    assert.equal(fallbackCanonicalUrl, "https://www.tiktok.com/@creator/video/777");
+    assert.equal(ttYtDlpFallback.kind, "social_media");
+    assert.equal(ttYtDlpFallback.title, "Fallback TikTok");
+
     // 15f: validateToolCall & executeToolCall for inspect_image & inspect_url
     assert.equal(validateToolCall("inspect_image", { source: "attached" }, {}).ok, false);
     assert.equal(
