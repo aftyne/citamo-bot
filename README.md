@@ -14,6 +14,7 @@ Send `.chelp` in any chat to print the command list inside WhatsApp.
 | `.cdl <url>` | URL | Open MP4/MP3 menu, or pass `mp4` / `mp3` directly |
 | `.csc [crop] [nobg] [url]` | Reply, caption, or URL | Convert an image, GIF, or clip to a 512x512 WebP sticker |
 | `.cscs [crop] [1-10s] [url]` | Reply, caption, or URL | Create an animated WebP sticker with Opus audio |
+| `.cst <text>` | Text or reply | Create a white-background black text sticker |
 | `.cimg` / `.cvid` / `.cgif` | Reply to sticker | Convert a sticker back to PNG, MP4, or GIF |
 | `.crs [5-99%] [img] [url]` | Reply, caption, or URL | Resize a static image by percentage |
 | `.ccomp [size] [img\|vid]` | Reply or caption | Compress a local image or video to a target file size |
@@ -41,7 +42,7 @@ Downloads and transcodes a video for WhatsApp Status HD. It preserves the native
 
 ### `.cdl <url>`
 
-Fetches media metadata and sends a 2-minute menu to pick MP4 or MP3 (`1` or `mp4`, `2` or `mp3`, with a 25 MB MP3 cap). You can skip the menu by passing the format directly:
+Fetches media metadata and sends a 2-minute menu to pick MP4 or MP3 (`1` or `mp4`, `2` or `mp3`, reply `cancel` / `batal` to stop; MP3 files up to 200 MB, sent inline up to 50 MB or as a document over 50 MB). You can skip the menu by passing the format directly:
 
 ```text
 .cdl https://youtu.be/...
@@ -84,6 +85,14 @@ Creates an animated sticker embedded with Opus audio. The default clip length is
 ```text
 .cscs 8s
 .cscs crop 10s https://...
+```
+
+### `.cst <text>`
+
+Creates a white-background black text sticker (brat style) that preserves casing and manual line breaks. Provide text directly after `.cst` or reply to a text message (max 120 characters; emojis are not supported).
+
+```text
+.cst serah gua lah
 ```
 
 ### `.cimg`, `.cvid`, `.cgif`
@@ -151,7 +160,7 @@ To protect the host, the downloader blocks private and local IP ranges (SSRF), k
    ```
 2. Create the bind-mount directories owned by UID/GID `1000` (matching the container's `node` user):
    ```bash
-   mkdir -p data/auth_info_baileys data/secrets
+   mkdir -p data/auth_info_baileys data/secrets data/ai
    sudo chown -R 1000:1000 data
    ```
 3. Build and start the container, then watch the logs to scan the WhatsApp QR code:
@@ -190,7 +199,7 @@ npm run start:prod # production entrypoint
 
 ### Tests
 
-- `npm test`: Runs the 8 offline test suites (`test/test-security.js`, `test/test-pdf.js`, `test/test-sound-sticker.js`, `test/test-index.js`, `test/test-sticker.js`, `test/test-clip.js`, `test/test-resize.js`, `test/test-compress.js`). This matches the GitHub Actions CI gate, except `test-pdf.js` skips PNG rendering if `pdftoppm` is not installed locally.
+- `npm test`: Runs the 9 offline test suites (`test/test-security.js`, `test/test-pdf.js`, `test/test-sound-sticker.js`, `test/test-index.js`, `test/test-sticker.js`, `test/test-clip.js`, `test/test-resize.js`, `test/test-compress.js`, `test/test-ai.js`). This matches the GitHub Actions CI gate, except `test-pdf.js` skips PNG rendering if `pdftoppm` is not installed locally.
 - `npm run test:dl`: Runs the live networked media download suite (`test/test-downloader.js`).
 
 ## Disclaimer

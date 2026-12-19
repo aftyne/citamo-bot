@@ -48,7 +48,7 @@ import {
   MAX_INSPECT_AUDIO_SECONDS,
   MAX_INSPECT_IMAGE_BYTES,
 } from "./lib/ai/inspect.js";
-import { HELP_TEXT, lookupCommandGuide } from "./lib/command-guide.js";
+import { lookupCommandGuide } from "./lib/command-guide.js";
 
 installSoundStickerProtoPatch(proto);
 
@@ -540,6 +540,7 @@ export function extractStickerMediaNode(unwrapped) {
 export function extractInspectImageNode(unwrapped) {
   if (!unwrapped) return null;
   if (unwrapped.imageMessage) {
+    if (unwrapped.imageMessage.viewOnce === true) return null;
     return {
       kind: "image",
       mime: unwrapped.imageMessage.mimetype || "image/jpeg",
@@ -554,6 +555,7 @@ export function extractInspectImageNode(unwrapped) {
     };
   }
   if (unwrapped.videoMessage?.gifPlayback) {
+    if (unwrapped.videoMessage.viewOnce === true) return null;
     return {
       kind: "gif",
       mime: unwrapped.videoMessage.mimetype || "video/mp4",
@@ -855,6 +857,20 @@ const pdfCmd = createPdfHandlers(commandCtx);
 const clipCmd = createClipHandlers(commandCtx);
 const resizeCmd = createResizeHandlers(commandCtx);
 const compressCmd = createCompressHandlers(commandCtx);
+const statefulCommandHandlers = [
+  downloadCmd,
+  stickerCmd,
+  pdfCmd,
+  clipCmd,
+  resizeCmd,
+  compressCmd,
+];
+
+export function clearOtherPendingMenus(menuKey, activeHandler = null, handlers = statefulCommandHandlers) {
+  for (const h of handlers) {
+    if (h !== activeHandler) h.clearPending?.(menuKey);
+  }
+}
 
 const groupAdminCache = createBoundedTtlMap({
   maxSize: 100,
@@ -1253,6 +1269,7 @@ async function startSock() {
       } else if (cmd === ".csc") {
         stickerCmd.handleSticker(msg, content, tokens.slice(1));
       } else if (cmd === ".cscs") {
+        clearOtherPendingMenus(menuKey, stickerCmd);
         stickerCmd.handleSoundSticker(msg, content, menuKey, tokens.slice(1));
       } else if (cmd === ".cst") {
         stickerCmd.handleTextSticker(msg, content, trimmed.slice(cmd.length).trim());
@@ -1261,14 +1278,19 @@ async function startSock() {
       } else if (cmd === ".cpng") {
         pdfCmd.handlePdfToPng(msg, content, tokens.slice(1));
       } else if (cmd === ".cpdf") {
+        clearOtherPendingMenus(menuKey, pdfCmd);
         pdfCmd.handlePdfBuild(msg, content, menuKey, senderJid, tokens.slice(1));
       } else if (cmd === ".cclip" || cmd === ".cc") {
+        clearOtherPendingMenus(menuKey, clipCmd);
         clipCmd.handleClip(msg, content, menuKey, tokens.slice(1), cmd);
       } else if (cmd === ".crs") {
+        clearOtherPendingMenus(menuKey, resizeCmd);
         resizeCmd.handleResize(msg, content, menuKey, tokens.slice(1));
       } else if (cmd === ".ccomp") {
+        clearOtherPendingMenus(menuKey, compressCmd);
         compressCmd.handleCompress(msg, content, menuKey, tokens.slice(1));
       } else if (cmd === ".cdl") {
+        clearOtherPendingMenus(menuKey, downloadCmd);
         downloadCmd.handleCdl(msg, menuKey, tokens);
       } else if (cmd === aiConfig.commandPrefix && aiHandler.enabled) {
         aiHandler.handleControlCommand({ msg, remoteJid, senderJid, args: tokens.slice(1) }).catch((e) =>

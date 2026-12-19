@@ -17,6 +17,7 @@ import {
 } from "../downloader.js";
 import { parsePdfInfo, PDF_RENDER_DPI } from "../pdf.js";
 import { fetchWithSafeRedirects } from "../lib/net-safety.js";
+import { extractPinterestHtmlMeta, extractScriptByIdLinear } from "../lib/scrapers.js";
 import { assertValidWhatsAppMediaTarget, createSticker, fetchImageFromUrl } from "../sticker.js";
 
 async function runTests() {
@@ -426,6 +427,50 @@ async function runTests() {
       server.close();
     }
     console.log("✅ Security Test 12 passed: fetchWithSafeRedirects shared deadline across slow hops");
+  }
+
+  // 13. Linear HTML scanners resist ReDoS on pathological 512 KB <meta> and 2 MB <script> inputs
+  {
+    const metaPayload =
+      '<meta content="a" '.repeat(Math.ceil((512 * 1024) / 19)).slice(0, 512 * 1024);
+    const t0 = performance.now();
+    const emptyMeta = extractPinterestHtmlMeta(metaPayload);
+    const metaMs = performance.now() - t0;
+    assert.ok(metaMs < 250, `Expected <meta> scan < 250ms, got ${metaMs.toFixed(1)}ms`);
+    assert.equal(emptyMeta.ogTitle, "");
+    assert.equal(emptyMeta.ogVideo, "");
+    assert.deepEqual(emptyMeta.ogImages, []);
+
+    const validMeta = extractPinterestHtmlMeta(
+      '<title>Fallback Title</title>' +
+        '<meta property="og:title" content="Pin &amp; Co">' +
+        '<meta content="https://v1.pinimg.com/videos/a.mp4" property="og:video:secure_url">' +
+        '<meta property="og:image" content="https://i.pinimg.com/originals/1.jpg">' +
+        '<meta content="https://i.pinimg.com/originals/2.jpg" property="og:image">',
+    );
+    assert.equal(validMeta.ogTitle, "Pin & Co");
+    assert.equal(validMeta.ogVideo, "https://v1.pinimg.com/videos/a.mp4");
+    assert.deepEqual(validMeta.ogImages, [
+      "https://i.pinimg.com/originals/1.jpg",
+      "https://i.pinimg.com/originals/2.jpg",
+    ]);
+
+    const scriptPrefix = '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">';
+    const scriptPayload = scriptPrefix + "x".repeat(2 * 1024 * 1024 - scriptPrefix.length);
+    const t1 = performance.now();
+    const unclosedScript = extractScriptByIdLinear(scriptPayload, "__UNIVERSAL_DATA_FOR_REHYDRATION__");
+    const scriptMs = performance.now() - t1;
+    assert.ok(scriptMs < 250, `Expected <script> scan < 250ms, got ${scriptMs.toFixed(1)}ms`);
+    assert.equal(unclosedScript, "");
+
+    const validScript = extractScriptByIdLinear(
+      '<script id="other">nope</script><script type="application/json" id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"ok":true}</script>',
+      "__UNIVERSAL_DATA_FOR_REHYDRATION__",
+    );
+    assert.equal(validScript, '{"ok":true}');
+    console.log(
+      `✅ Security Test 13 passed: linear HTML scanners (${metaMs.toFixed(1)}ms meta, ${scriptMs.toFixed(1)}ms script)`,
+    );
   }
 }
 

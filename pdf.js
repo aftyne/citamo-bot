@@ -149,9 +149,9 @@ export async function fetchPdfFromUrl(url, jobDir, { allowLoopbackForTests = fal
   return { inputPath: dl.destPath, baseName };
 }
 
-async function runPoppler(cmd, args, timeoutMs) {
+async function runPoppler(cmd, args, timeoutMs, runFn = run) {
   try {
-    return await run(cmd, args, timeoutMs);
+    return await runFn(cmd, args, timeoutMs);
   } catch (err) {
     const raw = err?.rawStderr || "";
     if (/Incorrect password/i.test(raw)) {
@@ -173,6 +173,7 @@ export async function convertPdfToPngs({
   allowLoopbackForTests = false,
   existingJobDir = null,
   existingCleanup = null,
+  runFn = run,
 }) {
   const execute = async (jobDir, cleanup) => {
     const safeCleanup = () => cleanup().catch(() => {});
@@ -204,26 +205,38 @@ export async function convertPdfToPngs({
       throw userError("No PDF file or URL provided.");
     }
 
+    let totalPages = 0;
+    let start = 1;
+    let end = 1;
+    let truncated = false;
+
     try {
       await assertPdfMagicBytes(inputPath);
 
       const initialInfoArgs = pageRange
-        ? [inputPath]
+        ? ["-f", String(pageRange.start), "-l", String(pageRange.end), inputPath]
         : ["-f", "1", "-l", String(MAX_PDF_PAGES), inputPath];
-      const infoOut = await runPoppler("pdfinfo", initialInfoArgs, PDFINFO_TIMEOUT_MS);
-      const { totalPages, maxEdgePts } = parsePdfInfo(infoOut);
-      const { start, end, truncated } = resolvePageRange(totalPages, pageRange);
 
-      let effectiveMaxEdgePts = maxEdgePts;
-      if (pageRange && (start > 1 || end > 1)) {
-        const rangeInfoOut = await runPoppler(
-          "pdfinfo",
-          ["-f", String(start), "-l", String(end), inputPath],
-          PDFINFO_TIMEOUT_MS,
-        );
-        effectiveMaxEdgePts = parsePdfInfo(rangeInfoOut).maxEdgePts || maxEdgePts;
+      let parsedInfo;
+      try {
+        const infoOut = await runPoppler("pdfinfo", initialInfoArgs, PDFINFO_TIMEOUT_MS, runFn);
+        parsedInfo = parsePdfInfo(infoOut);
+      } catch (err) {
+        if (err?.isUserSafe || !pageRange) throw err;
+        const fallbackOut = await runPoppler("pdfinfo", [inputPath], PDFINFO_TIMEOUT_MS, runFn);
+        parsedInfo = parsePdfInfo(fallbackOut);
       }
 
+      if (pageRange && parsedInfo.totalPages < 1) {
+        const fallbackOut = await runPoppler("pdfinfo", [inputPath], PDFINFO_TIMEOUT_MS, runFn);
+        parsedInfo = parsePdfInfo(fallbackOut);
+      }
+
+      totalPages = parsedInfo.totalPages;
+      ({ start, end, truncated } = resolvePageRange(totalPages, pageRange));
+      const clampedEnd = Math.min(end, totalPages);
+
+      const effectiveMaxEdgePts = parsedInfo.maxEdgePts;
       const estMaxPx = effectiveMaxEdgePts ? (effectiveMaxEdgePts / 72) * PDF_RENDER_DPI : 0;
       const scaleArgs =
         effectiveMaxEdgePts <= 0 || estMaxPx > MAX_RENDER_EDGE_PX
@@ -233,8 +246,9 @@ export async function convertPdfToPngs({
       const outPrefix = path.join(jobDir, "page");
       await runPoppler(
         "pdftoppm",
-        ["-png", ...scaleArgs, "-f", String(start), "-l", String(end), inputPath, outPrefix],
+        ["-png", ...scaleArgs, "-f", String(start), "-l", String(clampedEnd), inputPath, outPrefix],
         PDFTOPPM_TIMEOUT_MS,
+        runFn,
       );
     } finally {
       if (deleteInput) {

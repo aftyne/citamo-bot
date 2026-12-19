@@ -17,7 +17,7 @@ import {
   withPdfBuildSlot,
 } from "../index.js";
 import { buildSystemPrompt, createAiClient, redactApiKey, splitBubbles } from "../lib/ai/client.js";
-import { loadAiConfig } from "../lib/ai/config.js";
+import { loadAiConfig, normalizeJidId } from "../lib/ai/config.js";
 import { createDebouncer } from "../lib/ai/debounce.js";
 import {
   buildContextHeader,
@@ -594,6 +594,27 @@ async function runTests() {
     assert.equal(validateToolCall("resize_image", { source: "attached", preset: "50" }, mediaCtx).args.percent, 50);
     assert.equal(validateToolCall("compress_media", { source: "attached", target_mb: -5 }, mediaCtx).ok, false);
     assert.equal(validateToolCall("compress_media", { source: "attached", target_mb: 0.5 }, mediaCtx).args.targetBytes, 512 * 1024);
+    const smallImgCtx = {
+      attached: {
+        targetMsg: { key: { id: "a_sm" }, message: { imageMessage: { mimetype: "image/jpeg", fileLength: 150 * 1024 } } },
+        compress: { kind: "image", mime: "image/jpeg", fileLength: 150 * 1024, width: 800, height: 600, fileName: "" },
+      },
+      quoted: null,
+    };
+    const smallImgRes = validateToolCall("compress_media", { source: "attached" }, smallImgCtx);
+    assert.equal(smallImgRes.ok, true);
+    assert.ok(smallImgRes.args.targetBytes < 150 * 1024, `Expected default target < 150KB, got ${smallImgRes.args.targetBytes}`);
+
+    const smallVidCtx = {
+      attached: {
+        targetMsg: { key: { id: "v_sm" }, message: { videoMessage: { mimetype: "video/mp4", fileLength: 3 * 1024 * 1024 } } },
+        compress: { kind: "video", mime: "video/mp4", fileLength: 3 * 1024 * 1024, seconds: 10, ext: ".mp4", fileName: "" },
+      },
+      quoted: null,
+    };
+    const smallVidRes = validateToolCall("compress_media", { source: "attached" }, smallVidCtx);
+    assert.equal(smallVidRes.ok, true);
+    assert.ok(smallVidRes.args.targetBytes < 3 * 1024 * 1024, `Expected default target < 3MB, got ${smallVidRes.args.targetBytes}`);
 
     let runnerCalled = false;
     const ssrfRes = await executeToolCall(
@@ -3849,6 +3870,168 @@ async function runTests() {
     } finally {
       handler.shutdown();
     }
+  });
+
+  // 20. Regression checks: view-once inspect_image & quoted slot block, LID DM owner/allowlist, normalizeJidId, spoofed WebP, & .chelp cpdf fit
+  await withTempAiDir(async (dir) => {
+    // normalizeJidId strips leading @ and +
+    assert.equal(normalizeJidId("@628123456"), "628123456");
+    assert.equal(normalizeJidId("+628123456"), "628123456");
+    assert.equal(normalizeJidId("@+628123456:1@s.whatsapp.net"), "628123456");
+
+    // extractInspectImageNode rejects viewOnce === true
+    assert.equal(extractInspectImageNode({ imageMessage: { mimetype: "image/jpeg", fileLength: 1000, viewOnce: true } }), null);
+    assert.equal(extractInspectImageNode({ videoMessage: { mimetype: "video/mp4", fileLength: 1000, gifPlayback: true, viewOnce: true } }), null);
+
+    // .chelp cpdf fit copy matches actual behavior
+    const cpdfText = lookupCommandGuide("cpdf").text;
+    assert.match(cpdfText, /original aspect ratio/i);
+    assert.match(cpdfText, /default is A4/i);
+
+    // normalizeImageBufferToDataUrl rejects spoofed VP8X (64x64) + inner VP8L (3000x3000) before FFmpeg
+    const makeChunk = (fourCC, payload) => {
+      const hdr = Buffer.alloc(8);
+      hdr.write(fourCC, 0, "ascii");
+      hdr.writeUInt32LE(payload.length, 4);
+      const pad = payload.length & 1 ? Buffer.from([0]) : Buffer.alloc(0);
+      return Buffer.concat([hdr, payload, pad]);
+    };
+    const body = Buffer.concat([
+      Buffer.from("WEBP", "ascii"),
+      (() => {
+        const p = Buffer.alloc(10);
+        p.writeUIntLE(63, 4, 3);
+        p.writeUIntLE(63, 7, 3);
+        return makeChunk("VP8X", p);
+      })(),
+      (() => {
+        const p = Buffer.alloc(5);
+        p[0] = 0x2f;
+        p.writeUInt32LE((2999 | (2999 << 14)) >>> 0, 1);
+        return makeChunk("VP8L", p);
+      })(),
+    ]);
+    const riff = Buffer.alloc(8);
+    riff.write("RIFF", 0, "ascii");
+    riff.writeUInt32LE(body.length, 4);
+    let ffmpegInvoked = false;
+    await assert.rejects(
+      () =>
+        normalizeImageBufferToDataUrl(Buffer.concat([riff, body]), {
+          mime: "image/webp",
+          runFn: async () => {
+            ffmpegInvoked = true;
+            return "";
+          },
+        }),
+      (err) => err?.isUserSafe === true && /2048x2048/.test(err.message),
+    );
+    assert.equal(ffmpegInvoked, false);
+
+    // LID DM owner + allowlist + quoted view-once media dropped (quotedKind=none)
+    const sent = [];
+    const seenPrompts = [];
+    let inspectImgRuns = 0;
+    const cfg = loadAiConfig({
+      AI_ENABLED: "true",
+      AI_API_KEY: "test-key",
+      AI_DB_PATH: path.join(dir, "lid_vo.db"),
+      AI_OWNER_JIDS: "+628111111111",
+      AI_DM_ALLOWLIST: "@628111111111",
+      AI_CHAT_COOLDOWN_MS: "0",
+      AI_DEBOUNCE_MIN_MS: "0",
+      AI_DEBOUNCE_MAX_MS: "0",
+      AI_DM_ACTIVE_WINDOW_MS: "60000",
+    });
+    const handler = createAiHandler({
+      config: cfg,
+      client: {
+        chatCompletion: async ({ messages }) => {
+          seenPrompts.push(messages.at(-1)?.content || "");
+          return { content: "ok", toolCalls: [] };
+        },
+      },
+      sendSafe: async (_jid, payload) => {
+        if (payload?.text) sent.push(payload.text);
+        return { key: { id: `bot_${sent.length}` } };
+      },
+      readMessageSafe: async () => {},
+      sendPresenceSafe: async () => {},
+      getBotIdentity: () => ({ id: "628999999999@s.whatsapp.net", lid: "999999@lid", name: "Pian" }),
+      checkJobRateLimit: () => ({ limited: false }),
+      getQuotedContext,
+      extractStickerMediaNode,
+      extractAudioMediaNode,
+      extractInspectImageNode,
+      extractInspectAudioNode,
+      extractResizeImageNode,
+      extractCompressMediaNode,
+      commandRunners: {
+        inspectImage: async () => {
+          inspectImgRuns += 1;
+          return { ok: true };
+        },
+      },
+      delayFn: async () => {},
+      randomFn: () => 0.5,
+      stylizeFn: (t) => t,
+    });
+    try {
+      const lidMsg = {
+        key: {
+          remoteJid: "123456789@lid",
+          remoteJidAlt: "628111111111@s.whatsapp.net",
+          id: "lid_ctrl",
+          fromMe: false,
+        },
+        message: { conversation: "/pian status" },
+      };
+      await handler.handleControlCommand({
+        msg: lidMsg,
+        remoteJid: "123456789@lid",
+        senderJid: "123456789@lid",
+        args: ["status"],
+      });
+      assert.equal(sent.length, 1, "Owner LID DM with remoteJidAlt must pass isOwner");
+
+      const lidVoReply = {
+        key: {
+          remoteJid: "123456789@lid",
+          remoteJidAlt: "628111111111@s.whatsapp.net",
+          id: "lid_vo",
+          fromMe: false,
+        },
+        message: {
+          extendedTextMessage: {
+            text: "pian ini gambar apa",
+            contextInfo: {
+              stanzaId: "vo_img_1",
+              participant: "628222222222@s.whatsapp.net",
+              quotedMessage: {
+                viewOnceMessageV2: {
+                  message: { imageMessage: { mimetype: "image/jpeg", fileLength: 2048 } },
+                },
+              },
+            },
+          },
+        },
+      };
+      const triggered = handler.handleIncoming({
+        msg: lidVoReply,
+        content: lidVoReply.message,
+        remoteJid: "123456789@lid",
+        senderJid: "123456789@lid",
+        trimmed: "pian ini gambar apa",
+      });
+      assert.equal(triggered, true, "Allowlisted LID DM with remoteJidAlt must pass isChatAllowed");
+      await handler.flushKey("123456789@lid", "123456789@lid");
+      assert.equal(seenPrompts.length, 1);
+      assert.match(seenPrompts[0], /has_quoted_media=none/);
+      assert.equal(inspectImgRuns, 0);
+    } finally {
+      handler.shutdown();
+    }
+    console.log("✅ AI Test 20 passed: view-once drop, LID DM owner/allowlist, normalizeJidId, spoofed WebP, & .chelp cpdf");
   });
 }
 

@@ -7,6 +7,7 @@ import path from "node:path";
 import webp from "node-webpmux";
 import { TEMP_ROOT } from "../downloader.js";
 import {
+  convertStickerToMedia,
   createSticker,
   fetchImageFromUrl,
   isVideoPlatformUrl,
@@ -206,6 +207,93 @@ async function runTests() {
       assert.equal(fs.existsSync(carouselRes.inputPath), true);
 
       console.log("✅ Sticker Test 4 passed: isVideoPlatformUrl & fetchImageFromUrl(allowVideoClip) routing");
+
+      // 4b. Pinterest video Pin routes through downloadClipFn instead of downloadVideo
+      const pinClipSrc = path.join(srcDir, "pin_clip.mp4");
+      await fs.promises.writeFile(pinClipSrc, Buffer.from("fake-pin-mp4"));
+      let pinClipCleaned = false;
+      let pinClipArgs = null;
+      const pinRes = await fetchImageFromUrl("https://pin.it/abc123", jobDir, 0, {
+        resolvePinterestFn: async () => ({
+          kind: "video",
+          canonicalUrl: "https://www.pinterest.com/pin/123456/",
+          images: [],
+        }),
+        downloadClipFn: async (u, opts) => {
+          pinClipArgs = { u, opts };
+          return {
+            filePath: pinClipSrc,
+            cleanup: async () => {
+              pinClipCleaned = true;
+            },
+          };
+        },
+      });
+      assert.equal(pinClipCleaned, true);
+      assert.equal(pinClipArgs.u, "https://www.pinterest.com/pin/123456/");
+      assert.equal(pinClipArgs.opts.maxDurationSec, 8);
+      assert.equal(pinClipArgs.opts.audioOnly, false);
+      assert.equal(pinRes.contentType, "video/mp4");
+      assert.ok(fs.existsSync(pinRes.inputPath));
+
+      // 4c. convertStickerToMedia guards: corrupt WebP, spoofed static & animated VP8X+VP8L (>2048px)
+      const makeChunk = (fourCC, payload) => {
+        const hdr = Buffer.alloc(8);
+        hdr.write(fourCC, 0, "ascii");
+        hdr.writeUInt32LE(payload.length, 4);
+        const pad = payload.length & 1 ? Buffer.from([0]) : Buffer.alloc(0);
+        return Buffer.concat([hdr, payload, pad]);
+      };
+      const wrapWebp = (chunks) => {
+        const body = Buffer.concat([Buffer.from("WEBP", "ascii"), ...chunks]);
+        const riff = Buffer.alloc(8);
+        riff.write("RIFF", 0, "ascii");
+        riff.writeUInt32LE(body.length, 4);
+        return Buffer.concat([riff, body]);
+      };
+      const vp8xChunk = (w, h, flags = 0) => {
+        const p = Buffer.alloc(10);
+        p[0] = flags;
+        p.writeUIntLE(w - 1, 4, 3);
+        p.writeUIntLE(h - 1, 7, 3);
+        return makeChunk("VP8X", p);
+      };
+      const vp8lChunk = (w, h) => {
+        const p = Buffer.alloc(5);
+        p[0] = 0x2f;
+        p.writeUInt32LE((((w - 1) & 0x3fff) | (((h - 1) & 0x3fff) << 14)) >>> 0, 1);
+        return makeChunk("VP8L", p);
+      };
+
+      await assert.rejects(
+        () => convertStickerToMedia(Buffer.from("RIFF1234WEBPcorrupt"), "img"),
+        (err) => err?.isUserSafe === true,
+      );
+
+      const spoofStatic = wrapWebp([vp8xChunk(64, 64, 0), vp8lChunk(3000, 3000)]);
+      await assert.rejects(
+        () => convertStickerToMedia(spoofStatic, "img"),
+        (err) => err?.isUserSafe === true && /2048x2048/.test(err.message),
+      );
+
+      const anmfHdr = Buffer.alloc(16);
+      anmfHdr.writeUIntLE(64 - 1, 6, 3);
+      anmfHdr.writeUIntLE(64 - 1, 9, 3);
+      anmfHdr.writeUIntLE(100, 12, 3);
+      const spoofAnim = wrapWebp([
+        vp8xChunk(64, 64, 0x02),
+        makeChunk("ANIM", Buffer.alloc(6)),
+        makeChunk("ANMF", Buffer.concat([anmfHdr, vp8lChunk(3000, 3000)])),
+      ]);
+      await assert.rejects(
+        () => convertStickerToMedia(spoofAnim, "img"),
+        (err) => err?.isUserSafe === true && /2048x2048/.test(err.message),
+      );
+      await assert.rejects(
+        () => convertStickerToMedia(spoofAnim, "vid"),
+        (err) => err?.isUserSafe === true && /2048x2048/.test(err.message),
+      );
+      console.log("✅ Sticker Test 4b/4c passed: Pinterest video clip routing & WebP spoof/corrupt guards");
     } finally {
       await fs.promises.rm(testDir, { recursive: true, force: true });
       const afterDirs = new Set(fs.existsSync(TEMP_ROOT) ? fs.readdirSync(TEMP_ROOT) : []);

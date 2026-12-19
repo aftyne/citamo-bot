@@ -13,6 +13,7 @@ import {
   resolveClipWindow,
   withJobDir,
 } from "../downloader.js";
+import { downloadTikTokViaTikWm } from "../lib/scrapers.js";
 
 function execFilePromise(cmd, args) {
   return new Promise((resolve, reject) => {
@@ -330,6 +331,21 @@ async function runTests() {
 
       console.log("✅ Clip Test 4 passed: FFmpeg A/V clip, silent clip, & unsafe header rejection");
     }
+  }
+
+  // 5. downloadTikTokViaTikWm returns carousel metadata even when resolveCarousel is null
+  {
+    const res = await downloadTikTokViaTikWm("https://www.tiktok.com/@u/video/1", TEMP_ROOT, {
+      resolveCarousel: null,
+      fetchMetaFn: async () => ({
+        kind: "carousel",
+        title: "Photo Post",
+        slideUrls: ["https://cdn.example/1.jpg"],
+        audioUrl: null,
+      }),
+    });
+    assert.deepEqual(res, { kind: "carousel", title: "Photo Post" });
+    console.log("✅ Clip Test 5 passed: downloadTikTokViaTikWm carousel guard when resolveCarousel is null");
   }
 
   // Confirm temp/ is clean

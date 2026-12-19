@@ -5,7 +5,6 @@ import {
   assertSafeLocalMediaHeader,
   downloadClipForSoundSticker,
   downloadSafeToFile,
-  downloadVideo,
   FFMPEG_SAFE_INPUT_PROTOCOLS,
   FFMPEG_THREAD_ARGS,
   formatClipTimestamp,
@@ -354,25 +353,24 @@ export async function fetchImageFromUrl(
   url,
   jobDir,
   depth = 0,
-  { allowLoopbackForTests = false, allowVideoClip = false, downloadClipFn = downloadClipForSoundSticker } = {},
+  {
+    allowLoopbackForTests = false,
+    allowVideoClip = false,
+    downloadClipFn = downloadClipForSoundSticker,
+    resolvePinterestFn = resolvePinterestMedia,
+  } = {},
 ) {
   let currentUrl = url;
 
   if (isPinterestUrl(currentUrl) && !/\.(jpe?g|png|webp|gif)(\?|$)/i.test(currentUrl)) {
-    const pinMeta = await resolvePinterestMedia(currentUrl);
+    const pinMeta = await resolvePinterestFn(currentUrl);
     if (pinMeta?.kind === 'video') {
-      const vidMedia = await downloadVideo(pinMeta.canonicalUrl || currentUrl);
-      try {
-        const srcVid = vidMedia.filePath || vidMedia.slides?.[0];
-        if (!srcVid) {
-          throw userError('Could not extract video from that Pinterest Pin.');
-        }
-        const inputPath = path.join(jobDir, `source${path.extname(srcVid) || '.mp4'}`);
-        await fs.promises.copyFile(srcVid, inputPath);
-        return { inputPath, contentType: 'video/mp4' };
-      } finally {
-        await vidMedia.cleanup?.();
-      }
+      return downloadVideoClipToJobDir(
+        pinMeta.canonicalUrl || currentUrl,
+        jobDir,
+        8,
+        downloadClipFn,
+      );
     }
     if (pinMeta?.images?.length > 0) {
       currentUrl = pinMeta.images[0];
@@ -422,20 +420,16 @@ export async function fetchImageFromUrl(
               'That link is a video page, not an image. Use `.cscs <url>` for a sound sticker, or send the media directly.',
             );
           }
-          const pageMeta = await resolvePinterestMedia(finalUrl);
+          const pageMeta = await resolvePinterestFn(finalUrl);
           if (pageMeta?.kind === 'video') {
-            const vidMedia = await downloadVideo(pageMeta.canonicalUrl || finalUrl);
-            try {
-              const srcVid = vidMedia.filePath || vidMedia.slides?.[0];
-              if (!srcVid) {
-                throw userError('Could not extract video from that page.');
-              }
-              const inputPath = path.join(jobDir, `source${path.extname(srcVid) || '.mp4'}`);
-              await fs.promises.copyFile(srcVid, inputPath);
-              return { earlyReturn: { inputPath, contentType: 'video/mp4' } };
-            } finally {
-              await vidMedia.cleanup?.();
-            }
+            return {
+              earlyReturn: await downloadVideoClipToJobDir(
+                pageMeta.canonicalUrl || finalUrl,
+                jobDir,
+                8,
+                downloadClipFn,
+              ),
+            };
           }
           if (depth < 1 && pageMeta?.images?.length > 0 && pageMeta.images[0] !== finalUrl) {
             return {
@@ -984,6 +978,31 @@ export async function createSticker({
   });
 }
 
+function assertSafeWebpDimensions(img, frames = [], maxEdge = 2048) {
+  const candidates = [
+    img?.width,
+    img?.height,
+    img?.data?.vp8?.width,
+    img?.data?.vp8?.height,
+    img?.data?.vp8l?.width,
+    img?.data?.vp8l?.height,
+  ];
+  for (const frame of frames) {
+    if (!frame) continue;
+    candidates.push(
+      frame.width,
+      frame.height,
+      frame.vp8?.width,
+      frame.vp8?.height,
+      frame.vp8l?.width,
+      frame.vp8l?.height,
+    );
+  }
+  if (candidates.some((dim) => Number(dim || 0) > maxEdge)) {
+    throw userError(`Sticker is too large (max ${maxEdge}x${maxEdge}).`);
+  }
+}
+
 // Unpack ANIM/ANMF chunks via node-webpmux because ffmpeg demuxers fail on animated WebP.
 export async function convertStickerToMedia(stickerBuffer, targetFormat) {
   if (!Buffer.isBuffer(stickerBuffer) || stickerBuffer.length === 0) {
@@ -1000,16 +1019,25 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     const safeCleanup = () => cleanup().catch(() => {});
 
     const img = new webp.Image();
-    await img.load(stickerBuffer);
-
-    if (img.width > 2048 || img.height > 2048) {
-      throw userError('Sticker is too large (max 2048x2048).');
+    try {
+      await img.load(stickerBuffer);
+    } catch (err) {
+      if (err?.isUserSafe) throw err;
+      throw userError('Could not read that sticker.');
     }
+
+    const initialFrames = img.hasAnim && img.anim?.frames?.length ? [img.anim.frames[0]] : [];
+    assertSafeWebpDimensions(img, initialFrames);
 
     if (targetFormat === 'img') {
       const singleFrameWebp = path.join(jobDir, 'frame_000.webp');
       if (img.hasAnim && img.anim?.frames?.length > 0) {
-        await img._demuxFrame(singleFrameWebp, img.anim.frames[0]);
+        try {
+          await img._demuxFrame(singleFrameWebp, img.anim.frames[0]);
+        } catch (err) {
+          if (err?.isUserSafe) throw err;
+          throw userError('Could not read that sticker.');
+        }
       } else {
         await fs.promises.writeFile(singleFrameWebp, stickerBuffer);
       }
@@ -1048,14 +1076,17 @@ export async function convertStickerToMedia(stickerBuffer, targetFormat) {
     for (let i = 0; i < rawFrames.length; i++) {
       if (cycleDuration >= MAX_OUTPUT_DURATION_SEC && extracted.length > 0) break;
       const frame = rawFrames[i];
-      if (Number(frame.width || 0) > 2048 || Number(frame.height || 0) > 2048) {
-        throw userError('Sticker is too large (max 2048x2048).');
-      }
+      assertSafeWebpDimensions(img, [frame]);
       const delayMs = Math.min(1000, Math.max(20, Number(frame.delay) || 66));
       const delaySec = Number((delayMs / 1000).toFixed(3));
       const baseName = `frame_${String(i).padStart(3, '0')}`;
       const webpFile = `${baseName}.webp`;
-      await img._demuxFrame(path.join(jobDir, webpFile), frame);
+      try {
+        await img._demuxFrame(path.join(jobDir, webpFile), frame);
+      } catch (err) {
+        if (err?.isUserSafe) throw err;
+        throw userError('Could not read frames from that animated sticker.');
+      }
       extracted.push({ baseName, webpFile, delaySec });
       cycleDuration += delaySec;
     }

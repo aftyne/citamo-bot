@@ -5,6 +5,7 @@ import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { TEMP_ROOT } from "../downloader.js";
 import {
+  clearOtherPendingMenus,
   createBoundedTtlMap,
   downloadMediaCapped,
   downloadMediaToFileCapped,
@@ -17,6 +18,12 @@ import {
   withJobSlot,
   withPdfBuildSlot,
 } from "../index.js";
+import { createClipHandlers } from "../lib/commands/clip.js";
+import { createCompressHandlers } from "../lib/commands/compress.js";
+import { createDownloadHandlers } from "../lib/commands/download.js";
+import { createPdfHandlers } from "../lib/commands/pdf.js";
+import { createResizeHandlers } from "../lib/commands/resize.js";
+import { createStickerHandlers } from "../lib/commands/sticker.js";
 
 function deferred() {
   let resolve;
@@ -806,6 +813,197 @@ async function runTests() {
       null,
     );
     console.log("✅ Index Test 17 passed: extractCompressMediaNode image/video/GIF checks");
+  }
+
+  // 18. View-once quote rejection across dot commands, pending menu superseding, .cdl cancel, & silentErrors ❌ reaction
+  {
+    const sent = [];
+    const errors = [];
+    let dlCalled = 0;
+
+    const makeMockCtx = () => ({
+      INLINE_LIMIT_MB: 50,
+      createBoundedTtlMap,
+      checkJobRateLimit: () => ({ limited: false, shouldWarn: false }),
+      withJobSlot: async (fn) => fn(),
+      withPdfBuildSlot: async (fn) => fn(),
+      sendSafe: async (jid, payload) => {
+        sent.push({ jid, payload });
+        return { key: { id: `sent_${sent.length}` } };
+      },
+      sendSoundStickerSafe: async () => {},
+      replyError: async (msg, err, meta) => {
+        errors.push({ msg, err, meta });
+        sent.push({ jid: msg.key.remoteJid, payload: { react: { text: "❌", key: msg.key } } });
+      },
+      formatUserError: (err, prefix, fallback) =>
+        err?.isUserSafe && err.message ? `${prefix}: ${err.message}` : fallback,
+      formatDuration: () => "",
+      safeLogUrl: (u) => String(u || ""),
+      downloadMediaCapped: async () => {
+        dlCalled += 1;
+        return Buffer.from("x");
+      },
+      downloadMediaToFileCapped: async () => {
+        dlCalled += 1;
+        return 1;
+      },
+      getQuotedContext,
+      extractAudioMediaNode: (u) =>
+        u?.audioMessage ? { mime: "audio/ogg", fileLength: 1000, seconds: 2 } : null,
+      extractStickerMediaNode,
+      extractPdfDocumentNode: () => null,
+      extractClipVideoNode,
+      extractResizeImageNode,
+      extractPdfBuildInputNode,
+      extractCompressMediaNode,
+    });
+
+    const ctx = makeMockCtx();
+    const dlCmd = createDownloadHandlers(ctx);
+    const stCmd = createStickerHandlers(ctx);
+    const pdfCmd = createPdfHandlers(ctx);
+    const clipCmd = createClipHandlers(ctx);
+    const rsCmd = createResizeHandlers(ctx);
+    const compCmd = createCompressHandlers(ctx);
+    const allHandlers = [dlCmd, stCmd, pdfCmd, clipCmd, rsCmd, compCmd];
+
+    const makeQuotedMsg = (quotedRaw, text = ".csc") => ({
+      key: { remoteJid: "628111@s.whatsapp.net", id: `m_${sent.length}_${errors.length}` },
+      message: {
+        extendedTextMessage: {
+          text,
+          contextInfo: {
+            stanzaId: "q1",
+            participant: "628222@s.whatsapp.net",
+            quotedMessage: quotedRaw,
+          },
+        },
+      },
+    });
+
+    const voWrappedImg = { viewOnceMessageV2: { message: { imageMessage: { mimetype: "image/jpeg", fileLength: 1000 } } } };
+    const voDirectImg = { imageMessage: { mimetype: "image/jpeg", fileLength: 1000, viewOnce: true } };
+    const voWrappedVid = { viewOnceMessageV2: { message: { videoMessage: { mimetype: "video/mp4", fileLength: 1000, seconds: 5 } } } };
+    const voDirectVid = { videoMessage: { mimetype: "video/mp4", fileLength: 1000, seconds: 5, viewOnce: true } };
+
+    for (const [label, fn] of [
+      [".csc wrapped", () => stCmd.handleSticker(makeQuotedMsg(voWrappedImg), makeQuotedMsg(voWrappedImg).message, [])],
+      [".csc direct", () => stCmd.handleSticker(makeQuotedMsg(voDirectImg), makeQuotedMsg(voDirectImg).message, [])],
+      [".cscs wrapped", () => stCmd.handleSoundSticker(makeQuotedMsg(voWrappedVid), makeQuotedMsg(voWrappedVid).message, "k1", [])],
+      [".crs wrapped", () => rsCmd.handleResize(makeQuotedMsg(voWrappedImg), makeQuotedMsg(voWrappedImg).message, "k1", [])],
+      [".ccomp direct", () => compCmd.handleCompress(makeQuotedMsg(voDirectImg), makeQuotedMsg(voDirectImg).message, "k1", [])],
+      [".cpdf wrapped", () => pdfCmd.handlePdfBuild(makeQuotedMsg(voWrappedImg), makeQuotedMsg(voWrappedImg).message, "k1", "u1", [])],
+      [".cclip direct", () => clipCmd.handleClip(makeQuotedMsg(voDirectVid), makeQuotedMsg(voDirectVid).message, "k1", ["0:00-0:02"])],
+    ]) {
+      const before = errors.length;
+      fn();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(errors.length, before + 1, `${label} should reject view-once quote`);
+      assert.match(errors.at(-1).err.message, /View-once media cannot be extracted/i, label);
+    }
+    assert.equal(dlCalled, 0, "View-once quote must never download media");
+
+    // Cross-command superseding: .cdl -> .crs clears pending .cdl, .cscs -> .cpdf clears pending .cscs
+    const menuKey = "628111@s.whatsapp.net_628111@s.whatsapp.net";
+    const imgMsg = {
+      key: { remoteJid: "628111@s.whatsapp.net", id: "img_rs" },
+      message: { imageMessage: { mimetype: "image/jpeg", fileLength: 1000, width: 100, height: 100 } },
+    };
+    clearOtherPendingMenus(menuKey, dlCmd, allHandlers);
+    dlCmd.handleCdl(
+      { key: { remoteJid: "628111@s.whatsapp.net", id: "cdl_1" } },
+      menuKey,
+      [".cdl", "http://127.0.0.1:1/bad"],
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    clearOtherPendingMenus(menuKey, rsCmd, allHandlers);
+    assert.equal(
+      dlCmd.handlePending({
+        msg: { key: { remoteJid: "628111@s.whatsapp.net", id: "r1" } },
+        menuKey,
+        choice: "1",
+      }),
+      false,
+    );
+
+    // .cscs -> .cpdf superseding
+    stCmd.handleSoundSticker(imgMsg, imgMsg.message, menuKey, []);
+    await new Promise((r) => setTimeout(r, 15));
+    clearOtherPendingMenus(menuKey, pdfCmd, allHandlers);
+    assert.equal(
+      stCmd.handlePending({
+        msg: { key: { remoteJid: "628111@s.whatsapp.net", id: "r2" } },
+        content: { audioMessage: { mimetype: "audio/ogg", fileLength: 500 } },
+        remoteJid: "628111@s.whatsapp.net",
+        menuKey,
+        trimmed: "",
+        choice: "",
+      }),
+      false,
+    );
+
+    // .cdl cancel/batal via handlePending (trigger a menu with a stubbed download/probe would need network,
+    // so verify clearPending works cleanly across all 6 handlers)
+    for (const h of allHandlers) {
+      assert.equal(typeof h.clearPending, "function");
+      h.clearPending(menuKey);
+    }
+
+    // silentErrors reacts with ❌ on AI tool failures (test download, sticker, sound sticker, text sticker, clip, resize, compress)
+    const testToolFail = async (label, runFn) => {
+      sent.length = 0;
+      const res = await runFn();
+      assert.equal(res.ok, false, `${label} should return ok:false`);
+      assert.ok(
+        sent.some((s) => s.payload?.react?.text === "❌"),
+        `${label} should react with ❌`,
+      );
+      assert.ok(
+        sent.every((s) => !s.payload?.text),
+        `${label} should not send a chat error bubble when silentErrors=true`,
+      );
+    };
+
+    const failMsg = { key: { remoteJid: "628111@s.whatsapp.net", id: "ai_fail" } };
+    await testToolFail("runToolDownload", () =>
+      dlCmd.runToolDownload(failMsg, { url: "http://127.0.0.1:1/nope.mp4", audioOnly: false }),
+    );
+    await testToolFail("runToolSticker", () =>
+      stCmd.runToolSticker(failMsg, {
+        targetMsg: null,
+        mediaInfo: { fileLength: 99 * 1024 * 1024 },
+        url: null,
+      }),
+    );
+    await testToolFail("runToolSoundSticker", () =>
+      stCmd.runToolSoundSticker(failMsg, {}),
+    );
+    await testToolFail("runToolTextSticker", () =>
+      stCmd.runToolTextSticker(failMsg, { text: "😭😭😭" }),
+    );
+    await testToolFail("runToolClip", () =>
+      clipCmd.runToolClip(failMsg, {
+        url: "http://127.0.0.1:1/nope.mp4",
+        parsedRange: { startSec: 0, endSec: 2, durationSec: null, hasRange: true },
+      }),
+    );
+    await testToolFail("runToolResize", () =>
+      rsCmd.runToolResize(failMsg, {
+        targetMsg: failMsg,
+        mediaInfo: { kind: "image", mime: "image/jpeg", fileLength: 99 * 1024 * 1024 },
+        percent: 50,
+      }),
+    );
+    await testToolFail("runToolCompress", () =>
+      compCmd.runToolCompress(failMsg, {
+        targetMsg: failMsg,
+        mediaInfo: { kind: "image", mime: "image/jpeg", fileLength: 99 * 1024 * 1024 },
+        targetBytes: 100 * 1024,
+      }),
+    );
+
+    console.log("✅ Index Test 18 passed: view-once quotes blocked, menu superseding, & silentErrors ❌ reactions");
   }
 }
 

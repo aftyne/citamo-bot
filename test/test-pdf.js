@@ -8,6 +8,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { PDFDocument } from "pdf-lib";
 import { assertSafePublicUrl, run, runNodeWorker, TEMP_ROOT } from "../downloader.js";
+import { detectImageFormatFromBuffer, inspectWebpHeader } from "../lib/pdf-build-core.js";
 import {
   assertPdfMagicBytes,
   buildMergedPdf,
@@ -444,6 +445,7 @@ function runTests() {
       bigWebp.write("RIFF", 0, "ascii");
       bigWebp.write("WEBP", 8, "ascii");
       bigWebp.write("VP8X", 12, "ascii");
+      bigWebp.writeUInt32LE(10, 16);
       bigWebp[20] = 0x00;
       const wMinus1 = 5000 - 1;
       const hMinus1 = 4000 - 1;
@@ -516,10 +518,12 @@ function runTests() {
         (err) => err?.isUserSafe === true && /GIF/i.test(err.message),
       );
 
-      const animWebp = Buffer.alloc(24);
+      const animWebp = Buffer.alloc(30);
       animWebp.write("RIFF", 0, "ascii");
+      animWebp.writeUInt32LE(22, 4);
       animWebp.write("WEBP", 8, "ascii");
       animWebp.write("VP8X", 12, "ascii");
+      animWebp.writeUInt32LE(10, 16);
       animWebp[20] = 0x02;
       await assert.rejects(
         () => buildMergedPdf({ items: [{ kind: "image", buffer: animWebp, fileName: "a.webp" }] }),
@@ -638,6 +642,140 @@ function runTests() {
         }
         console.log("✅ Test 8 passed: buildMergedPdf opaque WebP->JPEG & alpha WebP->PNG via FFmpeg");
       }
+    }
+
+    // 9. RIFF WebP chunk walker (spoofed VP8X, >512B ANIM/ANMF, corrupt chunks) & single-call pdfinfo
+    {
+      const makeRiffChunk = (fourCC, payload) => {
+        const header = Buffer.alloc(8);
+        header.write(fourCC, 0, "ascii");
+        header.writeUInt32LE(payload.length, 4);
+        const pad = payload.length & 1 ? Buffer.from([0]) : Buffer.alloc(0);
+        return Buffer.concat([header, payload, pad]);
+      };
+      const wrapWebp = (chunks) => {
+        const body = Buffer.concat([Buffer.from("WEBP", "ascii"), ...chunks]);
+        const riff = Buffer.alloc(8);
+        riff.write("RIFF", 0, "ascii");
+        riff.writeUInt32LE(body.length, 4);
+        return Buffer.concat([riff, body]);
+      };
+      const makeVp8x = (w, h, flags = 0) => {
+        const p = Buffer.alloc(10);
+        p[0] = flags;
+        p.writeUIntLE(w - 1, 4, 3);
+        p.writeUIntLE(h - 1, 7, 3);
+        return makeRiffChunk("VP8X", p);
+      };
+      const makeVp8l = (w, h, alpha = false) => {
+        const p = Buffer.alloc(5);
+        p[0] = 0x2f;
+        const bits = ((w - 1) & 0x3fff) | (((h - 1) & 0x3fff) << 14) | (alpha ? 1 << 28 : 0);
+        p.writeUInt32LE(bits >>> 0, 1);
+        return makeRiffChunk("VP8L", p);
+      };
+
+      const spoofedWebp = wrapWebp([makeVp8x(64, 64, 0), makeVp8l(5000, 5000, false)]);
+      assert.equal(detectImageFormatFromBuffer(spoofedWebp), "webp");
+      const spoofedInfo = inspectWebpHeader(spoofedWebp);
+      assert.equal(spoofedInfo.width, 5000);
+      assert.equal(spoofedInfo.height, 5000);
+
+      const tmpDir = path.join(TEMP_ROOT, `test_pdf_webp_${crypto.randomUUID()}`);
+      fs.mkdirSync(tmpDir, { recursive: true });
+      try {
+        const spoofedPath = path.join(tmpDir, "spoofed.webp");
+        await fs.promises.writeFile(spoofedPath, spoofedWebp);
+        await assert.rejects(
+          () => buildMergedPdf({ items: [{ kind: "image", filePath: spoofedPath, fileName: "s.webp" }] }),
+          (err) => err?.isUserSafe === true && /too large|dimensions|4096/i.test(err.message),
+        );
+
+        // ANIM placed past 512 bytes behind an odd-length 701-byte EXIF chunk
+        const animBehindExif = wrapWebp([
+          makeVp8x(64, 64, 0x08),
+          makeRiffChunk("EXIF", Buffer.alloc(701, 0x41)),
+          makeRiffChunk("ANIM", Buffer.alloc(6)),
+          makeVp8l(64, 64, false),
+        ]);
+        assert.equal(detectImageFormatFromBuffer(animBehindExif), "animated_webp");
+        const animPath = path.join(tmpDir, "anim_late.webp");
+        await fs.promises.writeFile(animPath, animBehindExif);
+        await assert.rejects(
+          () => buildMergedPdf({ items: [{ kind: "image", filePath: animPath, fileName: "a.webp" }] }),
+          (err) => err?.isUserSafe === true && /Animated WebP/i.test(err.message),
+        );
+
+        // Truncated/overflow chunk size does not throw or loop
+        const hugeChunk = Buffer.alloc(20);
+        hugeChunk.write("RIFF", 0, "ascii");
+        hugeChunk.writeUInt32LE(12, 4);
+        hugeChunk.write("WEBP", 8, "ascii");
+        hugeChunk.write("EXIF", 12, "ascii");
+        hugeChunk.writeUInt32LE(0xffffffff, 16);
+        assert.equal(detectImageFormatFromBuffer(hugeChunk), "webp");
+        assert.deepEqual(inspectWebpHeader(hugeChunk), { hasAlpha: true, width: 0, height: 0 });
+
+        // Single-call pdfinfo with -f/-l + fallback when start > totalPages
+        const pdfPath = path.join(tmpDir, "sample.pdf");
+        await fs.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
+
+        const calls1 = [];
+        const res = await convertPdfToPngs({
+          filePath: pdfPath,
+          fileName: "sample.pdf",
+          pageRange: { start: 2, end: 4 },
+          runFn: async (cmd, args) => {
+            calls1.push({ cmd, args });
+            if (cmd === "pdfinfo") {
+              return "Pages: 5\nPage 2 size: 595 x 842 pts\nPage 3 size: 595 x 842 pts\nPage 4 size: 595 x 842 pts\n";
+            }
+            if (cmd === "pdftoppm") {
+              const outPrefix = args[args.length - 1];
+              await fs.promises.writeFile(`${outPrefix}-2.png`, Buffer.from("png"));
+              return "";
+            }
+            throw new Error(`Unexpected command: ${cmd}`);
+          },
+        });
+        try {
+          const pdfinfoCalls = calls1.filter((c) => c.cmd === "pdfinfo");
+          assert.equal(pdfinfoCalls.length, 1);
+          assert.deepEqual(pdfinfoCalls[0].args.slice(0, 4), ["-f", "2", "-l", "4"]);
+          assert.equal(res.totalPages, 5);
+          assert.equal(res.startPage, 2);
+          assert.equal(res.endPage, 4);
+          assert.equal(res.truncated, false);
+        } finally {
+          await res.cleanup();
+        }
+
+        // start > totalPages: pdfinfo -f 5 -l 7 fails -> falls back to plain pdfinfo -> clean userError
+        const calls2 = [];
+        await assert.rejects(
+          () =>
+            convertPdfToPngs({
+              filePath: pdfPath,
+              fileName: "sample.pdf",
+              pageRange: { start: 5, end: 7 },
+              runFn: async (cmd, args) => {
+                calls2.push({ cmd, args });
+                if (cmd === "pdfinfo" && args.includes("-f")) {
+                  throw Object.assign(new Error("out of range"), { rawStderr: "Wrong page range given" });
+                }
+                if (cmd === "pdfinfo") {
+                  return "Pages: 3\nPage size: 595 x 842 pts\n";
+                }
+                throw new Error(`Unexpected command: ${cmd}`);
+              },
+            }),
+          (err) => err?.isUserSafe === true && /PDF only has 3 pages/i.test(err.message),
+        );
+        assert.equal(calls2.filter((c) => c.cmd === "pdfinfo").length, 2);
+      } finally {
+        await fs.promises.rm(tmpDir, { recursive: true, force: true });
+      }
+      console.log("✅ Test 9 passed: RIFF WebP chunk walker guards & single-call pdfinfo range/fallback");
     }
   })();
 }

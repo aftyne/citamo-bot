@@ -9,7 +9,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "start": "node --watch-path=index.js --watch-path=downloader.js --watch-path=sticker.js --watch-path=pdf.js index.js",
+    "start": "node --watch-path=index.js --watch-path=downloader.js --watch-path=sticker.js --watch-path=pdf.js --watch-path=lib index.js",
     "start:prod": "node index.js",
     "test": "node test/test-security.js && node test/test-pdf.js && node test/test-sound-sticker.js && node test/test-index.js && node test/test-sticker.js && node test/test-clip.js && node test/test-resize.js && node test/test-compress.js && node test/test-ai.js",
     "test:dl": "node test/test-downloader.js"
