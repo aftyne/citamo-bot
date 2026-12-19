@@ -3631,6 +3631,225 @@ async function runTests() {
       audioHandler.shutdown();
     }
   });
+
+  // 19. Owner-only /pian nolimit command, quota bypass, cooldown retention, persistence, & status count
+  await withTempAiDir(async (dir) => {
+    const dbPath = path.join(dir, "nolimit.db");
+    const owner = "6287770000@s.whatsapp.net";
+    const userA = "6281110000@s.whatsapp.net";
+    const grpA = "120363000501@g.us";
+    const grpB = "120363000502@g.us";
+    const grpLimited = "120363000503@g.us";
+    const dmA = "6281110000@s.whatsapp.net";
+    const fixedNow = Date.parse("2026-12-19T07:00:00Z");
+    let nowClock = fixedNow;
+    let llmCalls = 0;
+    const replies = [];
+
+    const makeNoLimitHandler = () =>
+      createAiHandler({
+        config: loadAiConfig({
+          AI_ENABLED: "true",
+          AI_API_KEY: "test-key",
+          AI_DB_PATH: dbPath,
+          AI_DEBOUNCE_MS: "0",
+          AI_CHAT_COOLDOWN_MS: "5000",
+          AI_DAILY_LIMIT_PER_USER: "2",
+          AI_OWNER_JIDS: owner,
+        }),
+        client: {
+          chatCompletion: async () => {
+            llmCalls += 1;
+            return { content: `ok ${llmCalls}`, toolCalls: [] };
+          },
+        },
+        sendSafe: async (jid, payload) => {
+          replies.push({ jid, text: payload.text });
+          return { key: { id: `nl_${replies.length}` } };
+        },
+        nowFn: () => nowClock,
+        delayFn: async () => {},
+        stylizeFn: (t) => t,
+        getQuotedContext,
+        extractStickerMediaNode,
+        extractResizeImageNode,
+        extractCompressMediaNode,
+        commandRunners: {},
+      });
+
+    let handler = makeNoLimitHandler();
+    try {
+      // 1. Non-owner blocked on nolimit commands & hidden from non-owner help
+      for (const args of [["nolimit"], ["nolimit", "off"], ["nolimit", "list"]]) {
+        await handler.handleControlCommand({
+          msg: makeMsg({ remoteJid: grpA, participant: userA }),
+          remoteJid: grpA,
+          senderJid: userA,
+          args,
+        });
+        assert.match(replies.at(-1).text, /Only the bot owner/i);
+      }
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: userA }),
+        remoteJid: grpA,
+        senderJid: userA,
+        args: [],
+      });
+      assert.doesNotMatch(replies.at(-1).text, /\bnolimit\b/i);
+
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: [],
+      });
+      assert.match(replies.at(-1).text, /\/pian nolimit/);
+
+      // Empty list message
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["nolimit", "list"],
+      });
+      assert.match(replies.at(-1).text, /No chats have unlimited daily turns yet/i);
+
+      // 2. Owner enables nolimit on current group, current DM, and explicit group ID
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["nolimit"],
+      });
+      assert.match(replies.at(-1).text, /Removed daily limit for this group/i);
+
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: dmA, participant: owner }),
+        remoteJid: dmA,
+        senderJid: owner,
+        args: ["nolimit"],
+      });
+      assert.match(replies.at(-1).text, /Removed daily limit for this DM/i);
+
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["nolimit", grpB],
+      });
+      assert.match(replies.at(-1).text, /Removed daily limit for group `120363000502`/i);
+
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["nolimit", "list"],
+      });
+      const listText = replies.at(-1).text;
+      assert.match(listText, /\*Pian no-limit chats\*/);
+      assert.match(listText, /DMs: 6281110000/);
+      assert.match(listText, /Groups: 120363000501, 120363000502/);
+
+      // 3. No-limit group allows > limit without incrementing daily usage;
+      //    4. Cooldown (5s) still applies inside no-limit group
+      const sendChat = async (remoteJid, senderJid, text, id) => {
+        const m = makeMsg({ id, remoteJid, participant: senderJid, text });
+        handler.handleIncoming({
+          msg: m,
+          content: m.content,
+          remoteJid,
+          senderJid,
+          trimmed: text,
+        });
+        await handler.flushKey(remoteJid, senderJid);
+      };
+
+      await sendChat(grpA, userA, "pian 1", "nl_g1");
+      assert.equal(llmCalls, 1);
+
+      // Within 5s cooldown -> skipped
+      nowClock += 2000;
+      await sendChat(grpA, userA, "pian too fast", "nl_g_cd");
+      assert.equal(llmCalls, 1, "Cooldown must remain active in nolimit chats");
+
+      // Advance past cooldown for 3 more turns (total 4 > limit 2)
+      for (let i = 2; i <= 4; i++) {
+        nowClock += 6000;
+        await sendChat(grpA, userA, `pian ${i}`, `nl_g${i}`);
+      }
+      assert.equal(llmCalls, 4, "All 4 turns in nolimit group should succeed");
+      assert.equal(handler.getMemory().getStats().todayTurns, 0, "Nolimit turns must not increment ai_daily_usage");
+
+      // Same user (who even has a nolimit DM) in limited group still gets full 2 turns, blocked on 3rd
+      nowClock += 6000;
+      await sendChat(grpLimited, userA, "pian lim 1", "nl_l1");
+      nowClock += 6000;
+      await sendChat(grpLimited, userA, "pian lim 2", "nl_l2");
+      assert.equal(llmCalls, 6);
+      nowClock += 6000;
+      await sendChat(grpLimited, userA, "pian lim 3", "nl_l3");
+      assert.equal(llmCalls, 6, "Limited group must enforce daily limit even if user's DM is nolimit");
+      assert.match(replies.at(-1).text, /kuota ngobrol hari ini udah mentok/i);
+
+      // 5. Persists across /pian reset, /pian reset all, and DB reopen
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["reset"],
+      });
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["reset", "all"],
+      });
+      handler.shutdown();
+
+      handler = makeNoLimitHandler();
+      assert.equal(handler.getMemory().isNoLimit("group", "120363000501"), true);
+      assert.equal(handler.getMemory().isNoLimit("group", "120363000502"), true);
+      assert.equal(handler.getMemory().isNoLimit("dm", "6281110000"), true);
+
+      // 6. /pian status reports No-limit count
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["status"],
+      });
+      assert.match(replies.at(-1).text, /No-limit: 1 DMs \| 2 Groups/);
+
+      // 7. /pian nolimit off restores daily limit and updates status
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["nolimit", "off"],
+      });
+      assert.match(replies.at(-1).text, /Restored daily limit for this group/i);
+
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["nolimit", "off"],
+      });
+      assert.match(replies.at(-1).text, /not in Pian's no-limit list/i);
+
+      await handler.handleControlCommand({
+        msg: makeMsg({ remoteJid: grpA, participant: owner }),
+        remoteJid: grpA,
+        senderJid: owner,
+        args: ["status"],
+      });
+      assert.match(replies.at(-1).text, /No-limit: 1 DMs \| 1 Groups/);
+
+      console.log("✅ AI Test 19 passed: owner-only /pian nolimit, quota bypass, cooldown, persistence, & status");
+    } finally {
+      handler.shutdown();
+    }
+  });
 }
 
 runTests().catch((err) => {
