@@ -12,5 +12,5 @@ cookies.txt
 *.db-wal
 *.db-shm
 .agents/
+.claude/
 anti-slop/
-AGENTS.md
