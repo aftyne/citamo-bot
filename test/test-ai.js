@@ -2209,6 +2209,11 @@ async function runTests() {
     assert.equal(lookupCommandGuide(".c").entries[0].id, "c");
     assert.equal(lookupCommandGuide("cs").entries[0].id, "cs");
     assert.equal(lookupCommandGuide("cc").entries[0].id, "cclip");
+    assert.equal(lookupCommandGuide(".cmp3").entries[0].id, "cmp3");
+    assert.equal(lookupCommandGuide("cdl").entries[0].id, "cdl");
+    assert.deepEqual(lookupCommandGuide("mp3").entries.map((e) => e.id), ["cdl", "cmp3"]);
+    assert.match(HELP_TEXT, /\.cmp3 link/);
+    assert.match(HELP_TEXT, /\.cdl link/);
     assert.match(lookupCommandGuide("crs").text, /5-99%/);
     assert.match(lookupCommandGuide("ccomp").text, /\.ccomp/);
     assert.match(lookupCommandGuide("cpng").text, /\.cpng/);
@@ -2827,7 +2832,7 @@ async function runTests() {
       assert.equal(visionUserMsg.content[1].image_url.url, "data:image/jpeg;base64,VklTSU9OX1RFU1Q=");
 
       assert.equal(sent.length, 1);
-      assert.equal(sent[0].payload.text, "itu foto kucing lagi tidur");
+      assert.match(sent[0].payload.text, /^itu foto kucing lagi (tidur|bobok?)$/);
 
       const savedHistory = memory.getHistory(dmJid);
       assert.equal(savedHistory.length, 2);

@@ -11,6 +11,7 @@ Send `.chelp` in any chat to print the command list inside WhatsApp.
 | `.c <url>` | URL | Download an HD MP4 video or photo carousel |
 | `.cs <url>` | URL | Download a Status-ready HD video (auto-splits over 60s) |
 | `.cclip [range] [url]` (`.cc`) | Reply, caption, or URL | Trim a video to a time range |
+| `.cmp3 [url]` | Reply, caption, or URL | Get only the audio of a video as MP3 |
 | `.cdl <url>` | URL | Open MP4/MP3 menu, or pass `mp4` / `mp3` directly |
 | `.csc [crop] [nobg] [url]` | Reply, caption, or URL | Convert an image, GIF, or clip to a 512x512 WebP sticker |
 | `.cscs [crop] [1-10s] [url]` | Reply, caption, or URL | Create an animated WebP sticker with Opus audio |
@@ -38,6 +39,14 @@ Downloads and transcodes a video for WhatsApp Status HD. It preserves the native
 
 ```text
 .cs https://www.instagram.com/reel/...
+```
+
+### `.cmp3 [url]`
+
+Sends only the audio as MP3, with no menu. It accepts a link, or a replied or captioned WhatsApp video (up to 50 MB and 60 minutes). GIFs, view-once quotes, and videos without sound are rejected.
+
+```text
+.cmp3 https://youtu.be/...
 ```
 
 ### `.cdl <url>`

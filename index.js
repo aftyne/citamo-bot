@@ -63,7 +63,7 @@ const MAX_RECONNECT_DELAY_MS = 60_000;
 const HELP_COOLDOWN_MS = 10_000;
 const HELP_DETAIL_COOLDOWN_MS = 3_000;
 const MAX_SENT_IDS = 200;
-const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cst", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cclip", ".cc", ".crs", ".ccomp"]);
+const HEAVY_COMMANDS = new Set([".c", ".cs", ".csc", ".cscs", ".cst", ".cimg", ".cvid", ".cgif", ".cpng", ".cdl", ".cmp3", ".cclip", ".cc", ".crs", ".ccomp"]);
 
 const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || "warn" });
 
@@ -1141,7 +1141,7 @@ async function startSock() {
       activeSock = sock;
       reconnectAttempt = 0;
       startHeartbeat();
-      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .cclip, .crs, .ccomp, .cpdf, .csc, .cscs, .cst, .cdl, .cpng, and .chelp");
+      console.log("✅ Connected to WhatsApp. Listening for .c, .cs, .cclip, .crs, .ccomp, .cpdf, .csc, .cscs, .cst, .cdl, .cmp3, .cpng, and .chelp");
     }
     if (connection === "close") {
       activeSock = null;
@@ -1292,6 +1292,8 @@ async function startSock() {
       } else if (cmd === ".cdl") {
         clearOtherPendingMenus(menuKey, downloadCmd);
         downloadCmd.handleCdl(msg, menuKey, tokens);
+      } else if (cmd === ".cmp3") {
+        downloadCmd.handleCmp3(msg, content, tokens);
       } else if (cmd === aiConfig.commandPrefix && aiHandler.enabled) {
         aiHandler.handleControlCommand({ msg, remoteJid, senderJid, args: tokens.slice(1) }).catch((e) =>
           console.error(`${cmd} handler error:`, e),

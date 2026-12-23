@@ -1,9 +1,11 @@
 // test-index.js — unit tests for withJobSlot concurrency cap and downloadMediaCapped
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
-import { TEMP_ROOT } from "../downloader.js";
+import { promisify } from "node:util";
+import { probeCodecs, TEMP_ROOT, withJobDir } from "../downloader.js";
 import {
   clearOtherPendingMenus,
   createBoundedTtlMap,
@@ -24,6 +26,8 @@ import { createDownloadHandlers } from "../lib/commands/download.js";
 import { createPdfHandlers } from "../lib/commands/pdf.js";
 import { createResizeHandlers } from "../lib/commands/resize.js";
 import { createStickerHandlers } from "../lib/commands/sticker.js";
+
+const execFilePromise = promisify(execFile);
 
 function deferred() {
   let resolve;
@@ -1004,6 +1008,161 @@ async function runTests() {
     );
 
     console.log("✅ Index Test 18 passed: view-once quotes blocked, menu superseding, & silentErrors ❌ reactions");
+  }
+
+  // 19. .cmp3 routing, input guards, local MP3 extraction, & unchanged .c / .cdl routing
+  {
+    const jid = "628111@s.whatsapp.net";
+    const sent = [];
+    const errors = [];
+    let downloads = [];
+    let sourcePath = null;
+    let sentAudio = null;
+    const cmd = createDownloadHandlers({
+      INLINE_LIMIT_MB: 50,
+      createBoundedTtlMap,
+      withJobSlot: async (fn) => fn(),
+      sendSafe: async (_jid, payload) => {
+        if (payload.audio) {
+          sentAudio = { ...payload, codecs: await probeCodecs(payload.audio.url) };
+        }
+        sent.push(payload);
+      },
+      replyError: async (_msg, err, meta) => errors.push({ err, meta }),
+      formatDuration: () => "",
+      safeLogUrl: (u) => String(u || ""),
+      downloadMediaToFileCapped: async (target, dest) => {
+        downloads.push(target);
+        if (!sourcePath) throw new Error("stub download");
+        fs.copyFileSync(sourcePath, dest);
+      },
+      getQuotedContext,
+      extractClipVideoNode,
+    });
+    const key = { remoteJid: jid, id: "cmp3_1" };
+    const reset = () => {
+      sent.length = 0;
+      errors.length = 0;
+      downloads = [];
+      sentAudio = null;
+    };
+    const runCmp3 = async (content, text = ".cmp3") => {
+      reset();
+      await cmd.handleCmp3({ key, message: content }, content, text.split(" "));
+    };
+    const quote = (quotedMessage) => ({
+      extendedTextMessage: {
+        text: ".cmp3",
+        contextInfo: { stanzaId: "q1", participant: "628222@s.whatsapp.net", quotedMessage },
+      },
+    });
+    const video = (extra = {}) => ({
+      videoMessage: { mimetype: "video/mp4", fileLength: 1000, seconds: 2, ...extra },
+    });
+    const cmp3Dirs = () => fs.readdirSync(TEMP_ROOT).filter((d) => d.startsWith("cmp3_"));
+
+    // No input, non-link text, and a quoted image all show usage
+    for (const [content, text] of [
+      [{ conversation: ".cmp3" }, ".cmp3"],
+      [{ conversation: ".cmp3 hello" }, ".cmp3 hello"],
+      [quote({ imageMessage: { mimetype: "image/jpeg", fileLength: 1000 } }), ".cmp3"],
+    ]) {
+      await runCmp3(content, text);
+      assert.match(sent[0].text, /^Usage: `\.cmp3 <url>`/);
+      assert.equal(errors.length + downloads.length, 0);
+    }
+
+    // Guards reject before any download
+    for (const [content, pattern] of [
+      [video({ gifPlayback: true }), /GIFs have no audio/],
+      [quote(video({ gifPlayback: true })), /GIFs have no audio/],
+      [quote(video({ viewOnce: true })), /View-once media cannot be extracted/],
+      [quote({ viewOnceMessageV2: { message: video() } }), /View-once media cannot be extracted/],
+      [quote(video({ fileLength: 51 * 1024 * 1024 })), /over the 50 MB limit/],
+    ]) {
+      await runCmp3(content);
+      assert.match(errors[0].err.message, pattern);
+      assert.equal(errors[0].err.isUserSafe, true);
+      assert.equal(downloads.length, 0);
+    }
+
+    // An attached video wins over a link, and a failed download leaves no temp files
+    await runCmp3(video({ caption: ".cmp3 http://127.0.0.1:1/a" }), ".cmp3 http://127.0.0.1:1/a");
+    assert.equal(downloads.length, 1);
+    assert.equal(errors[0].meta.logLabel, "Command .cmp3 failed");
+    assert.deepEqual(cmp3Dirs(), []);
+
+    // Links use the existing MP3 path; .c and every .cdl form keep their routes
+    const badUrl = "http://127.0.0.1:1/bad";
+    const waitForError = async () => {
+      for (let i = 0; i < 100 && errors.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+      return errors[0]?.meta.logLabel;
+    };
+    await runCmp3({ conversation: `.cmp3 ${badUrl}` }, `.cmp3 ${badUrl}`);
+    assert.match(await waitForError(), /\.cdl \(mp3\)/);
+    for (const [run, label] of [
+      [() => cmd.handleC({ key }, [".c", badUrl]), /\.cdl \(mp4\)/],
+      [() => cmd.handleCdl({ key }, "k", [".cdl", "mp4", badUrl]), /\.cdl \(mp4\)/],
+      [() => cmd.handleCdl({ key }, "k", [".cdl", "mp3", badUrl]), /\.cdl \(mp3\)/],
+      [() => cmd.handleCdl({ key }, "k", [".cdl", badUrl]), /\.cdl menu/],
+    ]) {
+      reset();
+      run();
+      assert.match(await waitForError(), label);
+    }
+
+    const hasFfmpeg = await execFilePromise("ffmpeg", ["-version"]).then(() => true, () => false);
+    if (!hasFfmpeg) {
+      console.log("⚠️ Index Test 19 MP3 extraction skipped: ffmpeg binary not found on PATH");
+    } else {
+      await withJobDir("indextest", async (srcDir, cleanupSrc) => {
+        try {
+          const picture = ["-y", "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=2:r=10"];
+          const avPath = path.join(srcDir, "av.mp4");
+          const silentPath = path.join(srcDir, "silent.mp4");
+          await execFilePromise("ffmpeg", [
+            ...picture, "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", avPath,
+          ]);
+          await execFilePromise("ffmpeg", [
+            ...picture, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", silentPath,
+          ]);
+
+          // Caption, reply, and video-document reply each produce a real audio-only MP3
+          sourcePath = avPath;
+          for (const content of [
+            video({ caption: ".cmp3" }),
+            quote(video()),
+            quote({ documentMessage: { mimetype: "video/mp4", fileName: "a.mp4", fileLength: 1000 } }),
+          ]) {
+            await runCmp3(content);
+            assert.equal(errors.length, 0, errors[0]?.err?.message);
+            assert.equal(sentAudio.mimetype, "audio/mpeg");
+            assert.equal(sentAudio.fileName, "audio.mp3");
+            assert.equal(sentAudio.codecs.audio, "mp3");
+            assert.equal(sentAudio.codecs.video, null);
+            assert.ok(Math.abs(sentAudio.codecs.duration - 2) < 0.3);
+            assert.equal(sent.at(-1).react.text, "✅");
+            assert.deepEqual(cmp3Dirs(), []);
+          }
+
+          sourcePath = silentPath;
+          await runCmp3(quote(video()));
+          assert.equal(errors[0].err.message, "No audio track found in this video.");
+          assert.equal(sentAudio, null);
+
+          sourcePath = path.join(srcDir, "playlist.mp4");
+          fs.writeFileSync(sourcePath, "#EXTM3U\nhttp://127.0.0.1/x");
+          await runCmp3(quote(video()));
+          assert.match(errors[0].err.message, /Unsupported or unsafe media file/);
+          assert.deepEqual(cmp3Dirs(), []);
+        } finally {
+          await cleanupSrc();
+        }
+      });
+    }
+
+    console.log("✅ Index Test 19 passed: .cmp3 routing, guards, MP3 extraction, & unchanged .c/.cdl routes");
   }
 }
 
