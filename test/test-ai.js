@@ -46,7 +46,7 @@ import {
   normalizeAudioFileToBase64,
   normalizeImageBufferToDataUrl,
 } from "../lib/ai/inspect.js";
-import { stylizeCasualIndo } from "../lib/ai/style.js";
+import { addMoodEmoji, extractMood, MOOD_EMOJIS, stylizeCasualIndo } from "../lib/ai/style.js";
 import { executeToolCall, validateToolCall } from "../lib/ai/tools.js";
 import { COMMAND_GUIDES, HELP_TEXT, lookupCommandGuide } from "../lib/command-guide.js";
 
@@ -1281,6 +1281,91 @@ async function runTests() {
     });
 
     console.log("✅ AI Test 8 passed: casual Indo stylizer unit rules & unstylized memory storage");
+  }
+
+  // 8b. Hidden mood tag & random mood emoji
+  {
+    assert.deepEqual(extractMood("[mood: sleepy] iya || bentar"), { mood: "sleepy", text: "iya || bentar" });
+    assert.deepEqual(extractMood("halo [Mood:HAPPY] bro"), { mood: "happy", text: "halo bro" });
+    assert.deepEqual(extractMood("[mood: very happy] halo"), { mood: null, text: "halo" });
+    assert.deepEqual(extractMood("[mood: constructor] halo"), { mood: null, text: "halo" });
+    assert.deepEqual(extractMood("halo"), { mood: null, text: "halo" });
+
+    const seq = (...values) => () => values.shift();
+    assert.equal(addMoodEmoji("iya", "sleepy", { rng: seq(0.29, 0, 0.9) }), "iya 😴");
+    assert.equal(addMoodEmoji("iya", "sleepy", { rng: seq(0.29, 0.99, 0.19) }), "iya 😪😪");
+    assert.equal(addMoodEmoji("iya", "sleepy", { rng: seq(0.3) }), "iya");
+    for (const [text, mood] of [
+      ["iya", "neutral"],
+      ["iya", null],
+      ["iya", "constructor"],
+      ["a".repeat(161), "happy"],
+      ["cek https://example.com/a", "happy"],
+      ["ketik `.cs`", "happy"],
+      ["iya 😴", "happy"],
+      ["siap ❤️", "happy"],
+      ["", "happy"],
+    ]) {
+      assert.equal(addMoodEmoji(text, mood, { rng: () => 0 }), text);
+    }
+
+    const moodPrompt = buildSystemPrompt("Pian");
+    for (const mood of Object.keys(MOOD_EMOJIS)) assert.ok(moodPrompt.includes(mood));
+
+    await withTempAiDir(async (dir) => {
+      const sent = [];
+      const replies = [];
+      const handler = createAiHandler({
+        config: loadAiConfig({
+          AI_ENABLED: "true",
+          AI_API_KEY: "k",
+          AI_DB_PATH: path.join(dir, "mood.db"),
+          AI_DEBOUNCE_MS: "0",
+          AI_CHAT_COOLDOWN_MS: "0",
+        }),
+        client: { chatCompletion: async () => replies.shift() },
+        sendSafe: async (_jid, payload) => {
+          if (payload.text) sent.push(payload.text);
+          return { key: { id: `mood_${sent.length}` } };
+        },
+        getQuotedContext,
+        extractStickerMediaNode,
+        extractResizeImageNode,
+        extractCompressMediaNode,
+        commandRunners: {},
+        delayFn: async () => {},
+        randomFn: () => 0,
+        stylizeFn: (text) => text,
+      });
+
+      try {
+        const dm = "628555@s.whatsapp.net";
+        const ask = async (text) => {
+          sent.length = 0;
+          const m = makeMsg({ remoteJid: dm, text });
+          handler.handleIncoming({ msg: m, content: m.content, remoteJid: dm, senderJid: dm, trimmed: text });
+          await handler.flushKey(dm, dm);
+        };
+        const lastStored = () => handler.getMemory().getHistory(dm).at(-1).content;
+
+        replies.push({ content: "[mood: sleepy] ngantuk || mau rebahan || nanti ya", toolCalls: [] });
+        await ask("pian lagi ngapain sekarang");
+        assert.deepEqual(sent, ["ngantuk 😴😴", "mau rebahan", "nanti ya"], "Max 1 emoji bubble per reply");
+        assert.equal(lastStored(), "[mood: sleepy] ngantuk || mau rebahan || nanti ya");
+
+        replies.push(
+          { content: "", toolCalls: [{ id: "t1", function: { name: "nope", arguments: "{}" } }] },
+          { content: "[mood: happy] yah gagal", toolCalls: [] },
+        );
+        await ask("pian coba bikinin dong");
+        assert.deepEqual(sent, ["yah gagal"], "Failed tools must force a neutral mood");
+        assert.equal(lastStored(), "[mood: neutral] yah gagal");
+      } finally {
+        handler.shutdown();
+      }
+    });
+
+    console.log("✅ AI Test 8b passed: hidden mood tag, random mood emoji, reply cap, & failure neutrality");
   }
 
   // 9. Simple wake-call 2-bubble cap, DM fromMe burst isolation, & WIB time context
