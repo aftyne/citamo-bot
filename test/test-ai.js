@@ -1202,6 +1202,9 @@ async function runTests() {
     assert.match(sysPrompt, /always use "aku" and "kamu" only/i);
     assert.match(sysPrompt, /Do not call or mention the user's name/i);
     assert.match(sysPrompt, /exact sender name/i);
+    assert.match(sysPrompt, /never tell or nag the user to go to sleep unprompted/i);
+    assert.match(sysPrompt, /only talk about sleep if the user brings it up first/i);
+    assert.match(sysPrompt, /do not bring up how late it is/i);
 
     assert.equal(sanitizePushName("."), "friend");
     assert.equal(sanitizePushName("..."), "friend");
@@ -1311,6 +1314,8 @@ async function runTests() {
 
     const moodPrompt = buildSystemPrompt("Pian");
     for (const mood of Object.keys(MOOD_EMOJIS)) assert.ok(moodPrompt.includes(mood));
+    assert.match(moodPrompt, /\[mood: neutral\]/);
+    assert.doesNotMatch(moodPrompt, /\[mood: sleepy\]/);
 
     await withTempAiDir(async (dir) => {
       const sent = [];
