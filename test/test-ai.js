@@ -1295,8 +1295,8 @@ async function runTests() {
     assert.deepEqual(extractMood("halo"), { mood: null, text: "halo" });
 
     const seq = (...values) => () => values.shift();
-    assert.equal(addMoodEmoji("iya", "sleepy", { rng: seq(0.29, 0, 0.9) }), "iya 😴");
-    assert.equal(addMoodEmoji("iya", "sleepy", { rng: seq(0.29, 0.99, 0.19) }), "iya 😪😪");
+    assert.equal(addMoodEmoji("iya", "sleepy", { rng: seq(0.29, 0, 0.9) }), "iya😴");
+    assert.equal(addMoodEmoji("iya", "sleepy", { rng: seq(0.29, 0.99, 0.19) }), "iya😪😪");
     assert.equal(addMoodEmoji("iya", "sleepy", { rng: seq(0.3) }), "iya");
     for (const [text, mood] of [
       ["iya", "neutral"],
@@ -1355,7 +1355,7 @@ async function runTests() {
 
         replies.push({ content: "[mood: sleepy] ngantuk || mau rebahan || nanti ya", toolCalls: [] });
         await ask("pian lagi ngapain sekarang");
-        assert.deepEqual(sent, ["ngantuk 😴😴", "mau rebahan", "nanti ya"], "Max 1 emoji bubble per reply");
+        assert.deepEqual(sent, ["ngantuk😴😴", "mau rebahan", "nanti ya"], "Max 1 emoji bubble per reply");
         assert.equal(lastStored(), "[mood: sleepy] ngantuk || mau rebahan || nanti ya");
 
         replies.push(
