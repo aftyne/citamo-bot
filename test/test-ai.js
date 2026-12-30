@@ -46,7 +46,7 @@ import {
   normalizeAudioFileToBase64,
   normalizeImageBufferToDataUrl,
 } from "../lib/ai/inspect.js";
-import { addMoodEmoji, extractMood, MOOD_EMOJIS, stylizeCasualIndo } from "../lib/ai/style.js";
+import { addMoodEmoji, enforceSelfName, extractMood, MOOD_EMOJIS, stylizeCasualIndo } from "../lib/ai/style.js";
 import { executeToolCall, validateToolCall } from "../lib/ai/tools.js";
 import { COMMAND_GUIDES, HELP_TEXT, lookupCommandGuide } from "../lib/command-guide.js";
 
@@ -552,6 +552,7 @@ async function runTests() {
       });
       assert.equal(memory.getHistory(grpA).length, 0);
       assert.equal(memory.getHistory(grpB).length, 1);
+      assert.equal(replies.at(-1).text, "oke, obrolan di chat ini udah pian lupain");
 
       // AI_OWNER_JIDS allowed in group B via /pian reset
       await handler.handleControlCommand({
@@ -561,6 +562,7 @@ async function runTests() {
         args: ["reset"],
       });
       assert.equal(memory.getHistory(grpB).length, 0);
+      assert.equal(replies.at(-1).text, "oke, obrolan di chat ini udah pian lupain");
 
       // Anyone allowed in DM via /pian forget
       await handler.handleControlCommand({
@@ -1199,7 +1201,33 @@ async function runTests() {
     assert.match(sysPrompt, /exclamation marks/i);
     assert.match(sysPrompt, /irritated|fed up/i);
     assert.doesNotMatch(sysPrompt, /deadpan humor/i);
-    assert.match(sysPrompt, /always use "aku" and "kamu" only/i);
+    assert.match(sysPrompt, /refer to yourself in the third person as "pian" \(lowercase\)/i);
+    assert.match(sysPrompt, /address the user as "kamu" only/i);
+    assert.match(sysPrompt, /never use aku, ku, -ku/i);
+    assert.match(sysPrompt, /earlier replies used "aku"/i);
+    assert.match(sysPrompt, /In English, use normal "I", "me", and "my"/i);
+    assert.match(buildSystemPrompt("Mochi"), /refer to yourself in the third person as "mochi" \(lowercase\)/i);
+
+    // Self-name post-processor unit tests
+    assert.equal(enforceSelfName("Aku, ku rasa (AKU)?"), "pian, pian rasa (pian)?");
+    assert.equal(enforceSelfName("Aku bantu ya", "Mochi"), "mochi bantu ya");
+    assert.equal(enforceSelfName("Aku bantu ya", "$pian"), "$pian bantu ya");
+    const longSelfText = `${"oke ".repeat(45)}Aku bakal cek dan ku kabarin.`;
+    assert.equal(enforceSelfName(longSelfText), `${"oke ".repeat(45)}pian bakal cek dan pian kabarin.`);
+    assert.equal(
+      enforceSelfName(
+        'Aku cek ```const aku = ku``` `aku` https://example.com/aku @aku "aku cinta kamu" “ku mau” dan ku bantu.',
+      ),
+      'pian cek ```const aku = ku``` `aku` https://example.com/aku @aku "aku cinta kamu" “ku mau” dan pian bantu.',
+    );
+    assert.equal(
+      enforceSelfName("buku kucing laku akuarium menurutku di-ku"),
+      "buku kucing laku akuarium menurutku di-ku",
+    );
+    assert.equal(
+      enforceSelfName('katanya "belum kelar\nAku lanjut aja'),
+      'katanya "belum kelar\npian lanjut aja',
+    );
     assert.match(sysPrompt, /Do not call or mention the user's name/i);
     assert.match(sysPrompt, /exact sender name/i);
     assert.match(sysPrompt, /never tell or nag the user to go to sleep unprompted/i);
@@ -1278,6 +1306,56 @@ async function runTests() {
         assert.deepEqual(sentTexts, ["iyaa bro belum ngeshare apa2"]);
         assert.deepEqual(delays, [200, 560]);
         assert.equal(handler.getMemory().getHistory(dm).at(-1).content, originalReply);
+
+        // enforceSelfName runs before SQLite storage; stylizeCasualIndo still runs only on send
+        const selfHandler = createAiHandler({
+          config: loadAiConfig({
+            AI_ENABLED: "true",
+            AI_API_KEY: "k",
+            AI_DB_PATH: path.join(dir, "self-name-mem.db"),
+            AI_DEBOUNCE_MS: "0",
+            AI_CHAT_COOLDOWN_MS: "0",
+          }),
+          client: {
+            chatCompletion: async () => ({
+              content: "[mood: neutral] Aku belum tau, ku cek dulu ya.",
+              toolCalls: [],
+            }),
+          },
+          sendSafe: async (_jid, payload) => {
+            if (payload.text) sentTexts.push(payload.text);
+            return { key: { id: `sn_${sentTexts.length}` } };
+          },
+          getQuotedContext,
+          getBotIdentity: () => ({ id: "628999000111@s.whatsapp.net", lid: "", name: "aftiyan" }),
+          extractStickerMediaNode,
+          extractResizeImageNode,
+          extractCompressMediaNode,
+          commandRunners: {},
+          delayFn: async (ms) => {
+            clock += ms;
+          },
+          randomFn: () => 0.9,
+          nowFn: () => clock,
+        });
+        try {
+          const m2 = makeMsg({ remoteJid: dm, text: "pian cek dong" });
+          selfHandler.handleIncoming({
+            msg: m2,
+            content: m2.content,
+            remoteJid: dm,
+            senderJid: dm,
+            trimmed: "pian cek dong",
+          });
+          await selfHandler.flushKey(dm, dm);
+          assert.equal(sentTexts.at(-1), "pian belum tau, pian cek dulu ya");
+          assert.equal(
+            selfHandler.getMemory().getHistory(dm).at(-1).content,
+            "[mood: neutral] pian belum tau, pian cek dulu ya.",
+          );
+        } finally {
+          selfHandler.shutdown();
+        }
       } finally {
         handler.shutdown();
       }
@@ -2484,7 +2562,7 @@ async function runTests() {
         senderJid: owner,
         args: ["reset", "global"],
       });
-      assert.match(replies.at(-1).text, /semua chat/i);
+      assert.equal(replies.at(-1).text, "oke, semua obrolan di semua chat udah pian lupain");
       assert.equal(memory.getHistory(dm).length, 0);
       assert.equal(memory.getHistory(grpA).length, 0);
       assert.equal(memory.getHistory(grpB).length, 0);
